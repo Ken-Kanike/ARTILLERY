@@ -1,10 +1,47 @@
 # Artilery
 
+[![CI](https://github.com/Ken-Kanike/ARTILLERY/actions/workflows/ci.yml/badge.svg)](https://github.com/Ken-Kanike/ARTILLERY/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-17764a.svg)](LICENSE)
+
 Event-driven agents that triage bugs, assign reviewers, and diagnose and roll back failed deployments.
 
-Break a deploy in the public sandbox and watch them deal with it. Each visitor gets a private
+| | |
+|---|---|
+| **Website** | <https://artillery-system.vercel.app> |
+| **API** | <https://artilery-api.onrender.com> ([health](https://artilery-api.onrender.com/health), [reference](https://artilery-api.onrender.com/docs)) |
+
+![The control room after a failed deploy. The track shows the pull request, review, approval, failed deploy and diagnosis.](docs/images/control-room.png)
+
+Break a deploy in the public sandbox and watch the agents deal with it. Each visitor gets a private
 session. The agents, queue, retries and dead letters are real. Jira, Notion, Slack and the
 deploy target are simulated.
+
+## Try it
+
+1. Open the [control room](https://artillery-system.vercel.app), choose how the deploy should fail and open a pull request.
+2. Approve it. The deploy fails, and the Ops agent reads the log, finds the cause and rolls back if it safely can.
+3. Report a bug with Jira down. It is retried, parked as a dead letter, and handled once you replay it.
+4. Optional: connect your own AI key on the [Models](https://artillery-system.vercel.app/models) page.
+
+You need no account and no key. Without a key, built-in rules diagnose the failures.
+
+## What it looks like
+
+**Agents.** What each one is doing now, and the queue that connects them.
+
+![Four agents under a queue bar. Review is working and the others are idle.](docs/images/agents.png)
+
+**Models.** Bring your own key and choose the model.
+
+![The Models page with a choice of seven providers and a field for an API key.](docs/images/models.png)
+
+**Ask.** Questions about the organization and what the agents did.
+
+![The chatbot explains that the last deployment ran out of memory.](docs/images/ask.png)
+
+**Organization.** Who owns each service, who is on call, and what depends on what.
+
+![A map of five services with arrows for their dependencies.](docs/images/organization.png)
 
 ## How it works
 
@@ -17,7 +54,7 @@ flowchart LR
     Q --> O[Ops agent] --> Q
     T & R & O --> S[(Postgres: state, event log, steps)]
     T & R --> G[(Neo4j: teams, services, on-call)]
-    O --> L[Gemini, or built-in rules]
+    O --> L[The visitor's AI model, or built-in rules]
     S --> UI[Next.js control room]
 ```
 
@@ -38,10 +75,25 @@ flowchart LR
 - **Dead letters can be replayed.** An event that keeps failing is parked with its error, never dropped.
 - **Two transports, one contract.** The Postgres queue keeps Kafka's durability and per-key order
   (`FOR UPDATE SKIP LOCKED`), so the app fits on a 512 MB server. The same end-to-end tests run on both.
-- **The AI is optional.** Without a key, or once the daily budget is spent, rules take over, and the
-  page says which one answered.
-- **Visitors can bring their own Gemini key.** It stays in the server's memory for their session, is dropped
-  after an hour without use, and never reaches the database, the queue or the logs. A test checks all three.
+- **The AI is optional.** Without a key, or when the provider fails, rules take over, and the page says
+  which one answered.
+- **The free server stays awake, and the database does not.** The API visits its own address every
+  10 minutes, and its health check skips the database, so the free hours of both last the month.
+
+## AI providers
+
+| Provider | Models offered |
+|---|---|
+| Google Gemini, OpenAI, Groq, Grok (xAI), Anthropic Claude, OpenRouter | The chat models your key can use, read from the provider |
+| Any other OpenAI-compatible service, such as Mistral, DeepSeek or Together | The ones it lists, or a name you type |
+
+- **Keys are never stored.** A key stays in the server's memory for one session and is dropped after an hour
+  without use. It never reaches the database, the queue or the logs. A test checks all three.
+- **A model is tested before it is used**, with one very short question.
+- **Custom addresses cannot reach private networks.** They must be public and use https. The server connects to
+  the exact address it checked and does not follow redirects.
+
+To add a provider, add an entry to `PROVIDERS` in [`shared/providers.py`](shared/providers.py).
 
 ## Run it
 
@@ -83,6 +135,7 @@ pytest
 | `shared/kafka_utils.py`, `shared/pg_bus.py` | The two event transports |
 | `shared/pg.py` | Postgres storage: sessions, event log, state, limits |
 | `shared/sandbox.py` | Simulated Jira, Notion, Slack and CodeDeploy |
+| `shared/providers.py`, `shared/visitor_keys.py` | AI providers, and the keys visitors bring |
 | `shared/worker.py` | Runs the agents |
 | `frontend/` | Next.js control room |
 
@@ -115,6 +168,6 @@ python -m scripts.teardown_aws --dry-run  # Preview first
 python -m scripts.teardown_aws            # Execute
 ```
 
-## 📜 License
+## License
 
-Internal project — not for public distribution.
+[MIT](LICENSE)
