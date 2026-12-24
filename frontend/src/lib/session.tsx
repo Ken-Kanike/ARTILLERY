@@ -108,15 +108,16 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         const session = await ensure();
         if (session !== polledFor) revision = -1;
         polledFor = session;
-        const fresh = await request<({ changed: true } & SessionState) | { changed: false; ai: AiStatus }>(`/sandbox/state?revision=${revision}`, { session });
+        // The site and the API deploy separately, so an older API may not send `ai` yet.
+        const fresh = await request<({ changed: true } & Omit<SessionState, "ai"> & { ai?: AiStatus }) | { changed: false; ai?: AiStatus }>(`/sandbox/state?revision=${revision}`, { session });
         if (stopped) return;
         setStatus("ready");
         if (id.current === session) {
           if (fresh.changed) {
             revision = fresh.revision;
-            setState(fresh);
+            setState({ ...fresh, ai: fresh.ai ?? EMPTY.ai });
           } else {
-            const { ai } = fresh;
+            const ai = fresh.ai ?? EMPTY.ai;
             setState((now) => (JSON.stringify(now.ai) === JSON.stringify(ai) ? now : { ...now, ai }));
           }
         }
