@@ -22,9 +22,9 @@ from __future__ import annotations
 import logging
 import os
 from functools import lru_cache
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger("artilery.config")
@@ -45,6 +45,40 @@ class ArtilerySettings(BaseSettings):
         default="local",
         description="Environment mode: 'local' (Docker infra) or 'production' (cloud services)",
     )
+
+    # ── Hosted app ───────────────────────────────────────────────────────
+    SANDBOX: bool = Field(
+        default=False,
+        description="Public demo: per-visitor sessions, and simulated Jira, Notion, Slack and CodeDeploy",
+    )
+    DATABASE_URL: Optional[str] = Field(
+        default=None,
+        description="Postgres URL. When set, Postgres replaces DynamoDB, S3 and ChromaDB",
+    )
+    EVENT_BUS: Literal["kafka", "postgres"] = Field(
+        default="kafka",
+        description="Event transport. 'postgres' needs no Kafka server",
+    )
+    GRAPH_BACKEND: Literal["neo4j", "memory"] = Field(
+        default="neo4j",
+        description="'memory' serves the demo organization without a Neo4j server",
+    )
+    RUN_WORKERS: bool = Field(
+        default=False,
+        description="Run the agents inside the API process instead of `python -m shared.worker`",
+    )
+    ALLOWED_ORIGINS: str = Field(
+        default="*",
+        description="Comma-separated origins allowed to call the API from a browser",
+    )
+    CLIENT_IP_HEADER: str = Field(
+        default="",
+        description="Header in which your proxy puts the visitor's IP. Empty uses the connection address",
+    )
+    ACTIONS_PER_HOUR: int = Field(default=60, description="Sandbox actions per visitor per hour")
+    CHATS_PER_HOUR: int = Field(default=30, description="Sandbox questions per visitor per hour")
+    ACTIONS_PER_DAY_TOTAL: int = Field(default=5000, description="Sandbox actions per day, all visitors")
+    LLM_CALLS_PER_DAY: int = Field(default=200, description="AI model calls per day, all visitors")
 
     # ── Confluent Cloud (Kafka) — used in production mode ────────────────
     CONFLUENT_BOOTSTRAP_SERVERS: Optional[str] = Field(
@@ -136,7 +170,7 @@ class ArtilerySettings(BaseSettings):
         description="Google Gemini API key (free from aistudio.google.com)",
     )
     GEMINI_MODEL: str = Field(
-        default="gemini-2.5-flash",
+        default="gemini-3.5-flash-lite",
         description="Gemini model name",
     )
 
@@ -186,6 +220,20 @@ class ArtilerySettings(BaseSettings):
         description="Fallback Slack channel ID when no on-call owner is found",
     )
 
+    @model_validator(mode="after")
+    def _isolate_sandbox(self) -> ArtilerySettings:
+        """A sandbox never holds real integration credentials, even if they are set."""
+        if self.SANDBOX:
+            if not self.DATABASE_URL:
+                raise ValueError("SANDBOX needs DATABASE_URL")
+            self.SLACK_BOT_TOKEN = self.JIRA_API_TOKEN = self.JIRA_USERNAME = self.NOTION_TOKEN = None
+            self.AWS_ACCESS_KEY_ID = self.AWS_SECRET_ACCESS_KEY = None
+            self.JIRA_URL = "https://jira.example.com"
+            self.JIRA_PROJECT_KEY = "DEMO"
+            self.NOTION_DATABASE_ID = "demo"
+            self.DEFAULT_SLACK_CHANNEL = "#ops-alerts"
+        return self
+
     # ── Helpers ──────────────────────────────────────────────────────────
 
     @property
@@ -197,9 +245,10 @@ class ArtilerySettings(BaseSettings):
         """Return Kafka connection config dict for producers/consumers.
 
         Local mode: plain TCP to localhost:9092 (Docker Kafka).
-        Production: SASL_SSL to Confluent Cloud.
+        Production: SASL_SSL to Confluent Cloud, or plain TCP to your own
+        broker when no Confluent key is set.
         """
-        if self.is_local:
+        if self.is_local or not self.CONFLUENT_API_KEY:
             return {
                 "bootstrap.servers": self.KAFKA_BOOTSTRAP_SERVERS,
             }
