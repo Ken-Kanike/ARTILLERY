@@ -40,6 +40,8 @@ flowchart LR
   (`FOR UPDATE SKIP LOCKED`), so the app fits on a 512 MB server. The same end-to-end tests run on both.
 - **The AI is optional.** Without a key, or once the daily budget is spent, rules take over, and the
   page says which one answered.
+- **Visitors can bring their own Gemini key.** It stays in the server's memory for their session, is dropped
+  after an hour without use, and never reaches the database, the queue or the logs. A test checks all three.
 
 ## Run it
 
