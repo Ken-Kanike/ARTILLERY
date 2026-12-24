@@ -9,6 +9,7 @@ const PAGES = [
   ["/events", "Event log"],
   ["/graph", "Organization"],
   ["/chatbot", "Ask"],
+  ["/models", "Models"],
   ["/agents", "How it works"],
 ];
 

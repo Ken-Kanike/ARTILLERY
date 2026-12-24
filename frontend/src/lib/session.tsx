@@ -158,7 +158,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   const restart = useCallback(() => {
     // Take the visitor's key off the server too, rather than waiting for it to expire.
-    if (id.current) void request("/sandbox/ai-key/remove", { session: id.current, body: {} }).catch(() => {});
+    if (id.current) void request("/sandbox/ai/remove", { session: id.current, body: {} }).catch(() => {});
     forget();
     wake.current();
   }, [forget]);

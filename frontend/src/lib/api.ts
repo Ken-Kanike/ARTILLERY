@@ -67,11 +67,20 @@ export interface Message {
   text: string;
 }
 
-/** Whose Gemini key answers: the visitor's, the site's, or none at all. */
+/** Whose key answers: the visitor's, the site's, or none at all. */
 export interface AiStatus {
   source: "visitor" | "site" | "rules";
+  /** What the visitor connected. It is not in use until they choose a model. */
+  provider?: string | null;
+  model?: string | null;
   problem: string | null;
   can_add_key: boolean;
+}
+
+/** What the Models page needs. The key itself never comes back from the server. */
+export interface AiSetup {
+  providers: { id: string; name: string; key_url: string | null }[];
+  connected: { id: string; name: string; models: string[]; model: string | null } | null;
 }
 
 export interface SessionState {
@@ -92,7 +101,7 @@ export interface Stats {
   event_bus: "kafka" | "postgres";
   graph: "neo4j" | "memory";
   ai_model: string | null;
-  own_key_model: string | null;
+  own_keys: boolean;
   agents: Partial<Record<string, { processed: number; failed: number; average_ms: number }>>;
 }
 

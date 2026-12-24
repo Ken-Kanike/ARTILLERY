@@ -60,7 +60,7 @@
     opacity: 0.5;
     cursor: default;
   }
-  input:not([type="checkbox"]),
+  input:not([type="checkbox"], [type="radio"]),
   select,
   textarea {
     display: block;
@@ -287,20 +287,17 @@
     color: var(--red);
   }
 
-  /* Own Gemini key */
+  /* AI model */
   .ai-key {
     margin-top: 2rem;
     padding-top: 1rem;
     border-top: 2px solid var(--ink);
   }
-  .ai-key > p {
+  .ai-key p {
     margin-top: 0.3rem;
   }
-  .ai-key form,
-  .ai-key > button {
-    margin-top: 0.9rem;
-  }
-  .ai-key a {
+  .ai-key a,
+  .models a {
     text-decoration: underline;
   }
   .ask .ai-key {
@@ -350,6 +347,7 @@
     cursor: pointer;
     padding: 0.5rem 0;
     font-weight: 650;
+    overflow-wrap: anywhere;
   }
   .diagnosis {
     display: grid;
@@ -360,6 +358,58 @@
   .diagnosis ul {
     list-style: disc;
     padding-left: 1.2rem;
+  }
+  .models {
+    max-width: 46rem;
+  }
+  .models .now {
+    background: var(--plate);
+    padding: 0.8rem 1.15rem 0.65rem;
+    overflow-wrap: anywhere;
+  }
+  .models .now + .problem {
+    margin-top: 0.75rem;
+  }
+  .models form {
+    margin-top: 1.75rem;
+  }
+  .models form button {
+    justify-self: start;
+  }
+  .models h2 {
+    margin-top: 2.75rem;
+  }
+  .models h2 ~ p {
+    margin-top: 0.5rem;
+    max-width: 62ch;
+  }
+  legend {
+    font-weight: 700;
+  }
+  .choices {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 13.5rem), 1fr));
+    gap: 0.5rem;
+    margin-top: 0.3rem;
+  }
+  .choices label {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    min-height: 2.75rem;
+    padding: 0.5rem 0.8rem 0.4rem;
+    border: 2px solid var(--seam);
+    font-weight: 400;
+    line-height: 1.2;
+    cursor: pointer;
+  }
+  .choices label:hover {
+    border-color: var(--soft);
+  }
+  .choices label:has(:checked) {
+    border-color: var(--ink);
+    background: var(--plate);
+    font-weight: 700;
   }
   .state {
     font-weight: 700;
@@ -399,7 +449,9 @@
     margin-bottom: 1rem;
     font-weight: 400;
   }
-  .check input {
+  .check input,
+  .choices input {
+    flex: none;
     width: 1.2rem;
     height: 1.2rem;
     accent-color: var(--ink);
