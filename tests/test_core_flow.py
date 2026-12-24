@@ -186,7 +186,7 @@ def call_gemini(response: httpx.Response) -> tuple[str, dict]:
     post = AsyncMock(return_value=response)
     settings = MagicMock(GEMINI_API_KEY="k", GEMINI_MODEL="gemini-test")
     with patch("httpx.AsyncClient.post", post), patch("shared.llm.get_settings", return_value=settings):
-        return asyncio.run(_invoke_gemini("hi", "be brief", 100, 0.1, True)), post.call_args.kwargs
+        return asyncio.run(_invoke_gemini("hi", "be brief", 100, 0.1, True, "k")), post.call_args.kwargs
 
 
 def test_gemini_reply_is_joined_without_thoughts() -> None:
