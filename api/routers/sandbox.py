@@ -7,16 +7,19 @@ deployments. The agents handle them exactly as they handle real events.
 
 from __future__ import annotations
 
+import re
 import secrets
 from typing import Any, Literal, Optional
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 from api.deps import limit, require_session
-from shared import context, org, pg
+from shared import context, org, pg, visitor_keys
 from shared.config import get_settings
 from shared.kafka_utils import KaosProducer
+from shared.llm import explain_gemini_error
 from shared.sandbox import plan_deploy, redact
 
 router = APIRouter(prefix="/sandbox", tags=["Sandbox"])
@@ -50,6 +53,10 @@ class ReviewIn(BaseModel):
     comment: str = Field(default="", max_length=300)
 
 
+class AiKeyIn(BaseModel):
+    key: SecretStr
+
+
 class RedeployIn(BaseModel):
     fixed: bool
 
@@ -80,8 +87,9 @@ def start_session(request: Request) -> dict[str, str]:
 def get_state(revision: int = -1, session: str = Depends(require_session)) -> dict[str, Any]:
     """Everything in this session, or just the revision if nothing changed."""
     current = pg.one("SELECT revision FROM sessions WHERE id = %s", (session,))["revision"]
+    ai = ai_status(session)
     if current == revision:
-        return {"revision": current, "changed": False}
+        return {"revision": current, "changed": False, "ai": ai}
 
     artifacts: dict[str, list[dict[str, Any]]] = {}
     for row in pg.query(
@@ -91,6 +99,7 @@ def get_state(revision: int = -1, session: str = Depends(require_session)) -> di
     return {
         "revision": current,
         "changed": True,
+        "ai": ai,
         "events": pg.query(
             "SELECT event_id, correlation_id, topic, key, payload, status, attempts, error, duration_ms, created_at "
             "FROM events WHERE session_id = %s ORDER BY id DESC LIMIT 200", (session,)),
@@ -99,6 +108,44 @@ def get_state(revision: int = -1, session: str = Depends(require_session)) -> di
             "FROM steps WHERE session_id = %s ORDER BY id DESC LIMIT 400", (session,)),
         "artifacts": artifacts,
     }
+
+
+def ai_status(session: str) -> dict[str, Any]:
+    """Who pays for this visitor's AI answers: they do, the site does, or nobody."""
+    settings = get_settings()
+    own, problem = visitor_keys.status(session)
+    source = "visitor" if own else "site" if settings.GEMINI_API_KEY else "rules"
+    return {"source": source, "problem": problem, "can_add_key": settings.RUN_WORKERS}
+
+
+@router.post("/ai-key")
+def add_ai_key(body: AiKeyIn, request: Request, session: str = Depends(require_session)) -> dict[str, Any]:
+    """Check a visitor's Gemini key with Google, then keep it in memory for this session."""
+    settings = get_settings()
+    if not settings.RUN_WORKERS:
+        raise HTTPException(404, "This server cannot use visitors' own keys.")
+    limit(request, "key", 10)
+    key = body.key.get_secret_value().strip()
+    if not re.fullmatch(r"[\w.-]{20,200}", key, re.ASCII):
+        raise HTTPException(422, "That does not look like a Gemini key. Copy the whole key and nothing else.")
+    try:
+        # Looking up the model proves the key works without using any quota.
+        response = httpx.get(
+            f"{settings.GEMINI_BASE_URL}/v1beta/models/{settings.GEMINI_MODEL}",
+            headers={"x-goog-api-key": key}, timeout=15,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Google could not be reached to check the key. Try again.") from exc
+    if response.status_code != 200:
+        raise HTTPException(422, explain_gemini_error(response.status_code))
+    visitor_keys.save(session, key)
+    return ai_status(session)
+
+
+@router.post("/ai-key/remove")
+def remove_ai_key(session: str = Depends(require_session)) -> dict[str, Any]:
+    visitor_keys.remove(session)
+    return ai_status(session)
 
 
 @router.post("/bugs", status_code=202)

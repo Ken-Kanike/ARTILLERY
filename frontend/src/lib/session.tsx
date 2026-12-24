@@ -1,10 +1,10 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, request, type SessionState } from "./api";
+import { ApiError, request, type AiStatus, type SessionState } from "./api";
 
 const STORAGE_KEY = "artilery-session";
-const EMPTY: SessionState = { revision: -1, events: [], steps: [], artifacts: {} };
+const EMPTY: SessionState = { revision: -1, ai: { source: "rules", problem: null, can_add_key: false }, events: [], steps: [], artifacts: {} };
 const BUSY_POLL = 700;
 const QUIET_POLL = 5_000;
 /** Stop asking for news when nobody has touched the page for this long. */
@@ -108,12 +108,17 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         const session = await ensure();
         if (session !== polledFor) revision = -1;
         polledFor = session;
-        const fresh = await request<SessionState & { changed: boolean }>(`/sandbox/state?revision=${revision}`, { session });
+        const fresh = await request<({ changed: true } & SessionState) | { changed: false; ai: AiStatus }>(`/sandbox/state?revision=${revision}`, { session });
         if (stopped) return;
         setStatus("ready");
-        if (fresh.changed && id.current === session) {
-          revision = fresh.revision;
-          setState(fresh);
+        if (id.current === session) {
+          if (fresh.changed) {
+            revision = fresh.revision;
+            setState(fresh);
+          } else {
+            const { ai } = fresh;
+            setState((now) => (JSON.stringify(now.ai) === JSON.stringify(ai) ? now : { ...now, ai }));
+          }
         }
         if (fresh.changed || Date.now() - lastTouch.current < 15_000) next = BUSY_POLL;
       } catch (error) {
@@ -151,6 +156,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   }, [ensure, forget]);
 
   const restart = useCallback(() => {
+    // Take the visitor's key off the server too, rather than waiting for it to expire.
+    if (id.current) void request("/sandbox/ai-key/remove", { session: id.current, body: {} }).catch(() => {});
     forget();
     wake.current();
   }, [forget]);

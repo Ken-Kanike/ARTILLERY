@@ -25,6 +25,8 @@ import json
 import logging
 from typing import Any, Optional
 
+import httpx
+
 from shared.config import get_settings
 
 logger = logging.getLogger("artilery.llm")
@@ -61,17 +63,31 @@ async def invoke_llm(
     settings = get_settings()
 
     if settings.SANDBOX:
-        from shared import pg
+        from shared import context, pg, visitor_keys
+        session = context.session_id.get()
+        own_key = visitor_keys.use(session)
+        if own_key:
+            try:
+                answer = await _invoke_gemini(prompt, system, max_tokens, temperature, json_output, own_key)
+            except LLMUnavailable as exc:
+                visitor_keys.report(session, str(exc))
+                raise
+            except httpx.HTTPError as exc:
+                visitor_keys.report(session, "Gemini could not be reached.")
+                raise LLMUnavailable("Gemini could not be reached.") from exc
+            visitor_keys.report(session, None)
+            return answer
         if not settings.GEMINI_API_KEY:
             raise LLMUnavailable("No AI model is configured")
         if not pg.allow("llm", settings.LLM_CALLS_PER_DAY, 86400):
             raise LLMUnavailable("The daily AI budget is used up")
-        return await _invoke_gemini(prompt, system, max_tokens, temperature, json_output)
+        return await _invoke_gemini(prompt, system, max_tokens, temperature, json_output, settings.GEMINI_API_KEY)
 
     # Priority 1: Gemini (free, fast, works everywhere)
     if settings.GEMINI_API_KEY:
         try:
-            return await _invoke_gemini(prompt, system, max_tokens, temperature, json_output)
+            return await _invoke_gemini(
+                prompt, system, max_tokens, temperature, json_output, settings.GEMINI_API_KEY)
         except Exception as exc:
             if not settings.is_local:
                 raise
@@ -85,16 +101,23 @@ async def invoke_llm(
     return await _invoke_ollama(prompt, system, max_tokens, temperature)
 
 
+def explain_gemini_error(status: int) -> str:
+    if status in (400, 401, 403):
+        return "Google did not accept the Gemini key."
+    if status == 429:
+        return "The Gemini key has no quota left for now."
+    return f"Gemini answered with an error (HTTP {status})."
+
+
 async def _invoke_gemini(
     prompt: str,
     system: Optional[str],
     max_tokens: int,
     temperature: float,
     json_output: bool,
+    api_key: str,
 ) -> str:
     """Invoke Google Gemini over its REST API."""
-    import httpx
-
     settings = get_settings()
     body: dict[str, Any] = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -107,12 +130,12 @@ async def _invoke_gemini(
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         response = await client.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent",
-            headers={"x-goog-api-key": settings.GEMINI_API_KEY or ""},
+            f"{settings.GEMINI_BASE_URL}/v1beta/models/{settings.GEMINI_MODEL}:generateContent",
+            headers={"x-goog-api-key": api_key},
             json=body,
         )
     if response.status_code != 200:
-        raise LLMUnavailable(f"Gemini returned HTTP {response.status_code}")
+        raise LLMUnavailable(explain_gemini_error(response.status_code))
     candidates = response.json().get("candidates") or [{}]
     parts = candidates[0].get("content", {}).get("parts", [])
     text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
@@ -129,8 +152,6 @@ async def _invoke_ollama(
     temperature: float,
 ) -> str:
     """Invoke Ollama local LLM."""
-    import httpx
-
     settings = get_settings()
     url = f"{settings.OLLAMA_BASE_URL}/api/generate"
 

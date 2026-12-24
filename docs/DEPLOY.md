@@ -16,6 +16,9 @@ Create a key at <https://aistudio.google.com/apikey>. Without one, failed deploy
 diagnosed by built-in rules and questions are answered with the matching data.
 `LLM_CALLS_PER_DAY` limits use to 200 calls a day.
 
+To keep your own quota for yourself, leave `GEMINI_API_KEY` empty in Render. Visitors can then add
+their own key on the website, which is held in memory only and never saved.
+
 ## 3. API and agents: Render
 
 1. At <https://dashboard.render.com> choose **New > Blueprint** and select this repository.

@@ -78,7 +78,7 @@ class ArtilerySettings(BaseSettings):
     ACTIONS_PER_HOUR: int = Field(default=60, description="Sandbox actions per visitor per hour")
     CHATS_PER_HOUR: int = Field(default=30, description="Sandbox questions per visitor per hour")
     ACTIONS_PER_DAY_TOTAL: int = Field(default=5000, description="Sandbox actions per day, all visitors")
-    LLM_CALLS_PER_DAY: int = Field(default=200, description="AI model calls per day, all visitors")
+    LLM_CALLS_PER_DAY: int = Field(default=200, description="Calls per day with GEMINI_API_KEY, all visitors. Visitors' own keys do not count")
 
     # ── Confluent Cloud (Kafka) — used in production mode ────────────────
     CONFLUENT_BOOTSTRAP_SERVERS: Optional[str] = Field(
@@ -168,6 +168,10 @@ class ArtilerySettings(BaseSettings):
     GEMINI_API_KEY: Optional[str] = Field(
         default=None,
         description="Google Gemini API key (free from aistudio.google.com)",
+    )
+    GEMINI_BASE_URL: str = Field(
+        default="https://generativelanguage.googleapis.com",
+        description="Gemini API address. Tests point this at a stand-in",
     )
     GEMINI_MODEL: str = Field(
         default="gemini-3.5-flash-lite",

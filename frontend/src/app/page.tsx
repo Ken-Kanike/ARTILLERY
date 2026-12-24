@@ -1,5 +1,6 @@
 "use client";
 
+import { AiKey } from "@/components/ai-key";
 import { Controls } from "@/components/controls";
 import { DeploymentReport, Log, YourTurn } from "@/components/results";
 import { readSignals, Track } from "@/components/track";
@@ -32,7 +33,10 @@ export default function ControlRoom() {
       </div>
 
       <div className="desk">
-        <Controls />
+        <div>
+          <Controls />
+          <AiKey />
+        </div>
         <Log steps={steps} />
       </div>
 

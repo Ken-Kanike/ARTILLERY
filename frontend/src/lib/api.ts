@@ -67,8 +67,16 @@ export interface Message {
   text: string;
 }
 
+/** Whose Gemini key answers: the visitor's, the site's, or none at all. */
+export interface AiStatus {
+  source: "visitor" | "site" | "rules";
+  problem: string | null;
+  can_add_key: boolean;
+}
+
 export interface SessionState {
   revision: number;
+  ai: AiStatus;
   events: PipelineEvent[];
   steps: Step[];
   artifacts: {
@@ -84,6 +92,7 @@ export interface Stats {
   event_bus: "kafka" | "postgres";
   graph: "neo4j" | "memory";
   ai_model: string | null;
+  own_key_model: string | null;
   agents: Partial<Record<string, { processed: number; failed: number; average_ms: number }>>;
 }
 
