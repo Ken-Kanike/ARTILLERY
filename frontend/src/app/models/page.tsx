@@ -68,12 +68,14 @@ function Connect({ providers, onChange }: { providers: AiSetup["providers"]; onC
   const [id, setId] = useState(providers[0].id);
   const [key, setKey] = useState("");
   const [address, setAddress] = useState("");
+  const [tried, setTried] = useState("");
   const chosen = providers.find((p) => p.id === id)!;
 
   return (
     <form
       onSubmit={(event) => {
         event.preventDefault();
+        setTried(id);
         void run(async () => onChange(await call<AiSetup>("/sandbox/ai/key", { provider: id, key, base_url: address })));
       }}
     >
@@ -135,7 +137,7 @@ function Connect({ providers, onChange }: { providers: AiSetup["providers"]; onC
       <button className="primary" disabled={busy}>
         {busy ? "Checking the key…" : "Connect"}
       </button>
-      {error && (
+      {error && tried === id && (
         <p role="alert" className="problem">
           {error}
         </p>
