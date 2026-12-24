@@ -21,7 +21,9 @@ from typing import Any, Optional, TypedDict
 from langgraph.graph import END, StateGraph
 
 from agents.ops import tools as ops_tools
+from shared.backends import get_graph, get_state
 from shared.config import get_settings
+from shared.trace import traced
 
 logger = logging.getLogger("artilery.ops.agent")
 LOG_FORMAT = "%(asctime)s | %(name)s | %(levelname)s | %(message)s"
@@ -46,6 +48,7 @@ class OpsState(TypedDict):
     failure_count: int
     deploy_start_time: str
     slack_notified: bool
+    rolled_back: bool
     error: Optional[str]
 
 
@@ -82,6 +85,8 @@ async def fetch_logs_node(state: OpsState) -> OpsState:
     """Fetch deployment failure logs from CloudWatch."""
     logger.info("OPS | Entering fetch_logs_node | deployment=%s", state["deployment_id"])
     try:
+        if state.get("error_logs"):  # the event already carried them
+            return {**state, "error": None}
         logs = await ops_tools.fetch_cloudwatch_logs(state["deployment_id"], state["service_name"])
         return {**state, "error_logs": logs, "error": None}
     except Exception as exc:
@@ -100,12 +105,13 @@ async def diagnose_node(state: OpsState) -> OpsState:
         )
 
         # Store deployment log in S3
-        try:
-            from shared.s3_utils import S3Client
-            s3 = S3Client()
-            s3.store_deployment_log(state["deployment_id"], state.get("error_logs", ""))
-        except Exception:
-            pass
+        if not get_settings().SANDBOX:
+            try:
+                from shared.s3_utils import S3Client
+                s3 = S3Client()
+                s3.store_deployment_log(state["deployment_id"], state.get("error_logs", ""))
+            except Exception:
+                pass
 
         return {**state, "diagnosis": diagnosis, "error": None}
     except Exception as exc:
@@ -140,11 +146,13 @@ async def notify_failure_node(state: OpsState) -> OpsState:
         )
 
     # Auto-rollback if confidence is high enough
+    rolled_back = False
     if diagnosis.get("auto_fixable") and diagnosis.get("confidence", 0) >= 0.8:
         logger.info("OPS | Auto-rollback triggered | confidence=%.2f", diagnosis["confidence"])
-        await ops_tools.trigger_rollback(state["deployment_id"], state["service_name"])
+        rollback = await ops_tools.trigger_rollback(state["deployment_id"], state["service_name"])
+        rolled_back = rollback["status"] == "rollback_triggered"
 
-    return {**state, "slack_notified": True, "failure_count": state.get("failure_count", 0) + 1}
+    return {**state, "slack_notified": True, "rolled_back": rolled_back, "failure_count": state.get("failure_count", 0) + 1}
 
 
 async def escalate_node(state: OpsState) -> OpsState:
@@ -245,14 +253,28 @@ def route_after_failure(state: OpsState) -> str:
 def compile() -> Any:
     graph = StateGraph(OpsState)
 
-    graph.add_node("route_event", route_event_node)
-    graph.add_node("trigger_deploy", trigger_deploy_node)
-    graph.add_node("fetch_logs", fetch_logs_node)
-    graph.add_node("diagnose", diagnose_node)
-    graph.add_node("notify_failure", notify_failure_node)
-    graph.add_node("escalate", escalate_node)
-    graph.add_node("resolve", resolve_node)
-    graph.add_node("error_handler", error_handler_node)
+    def add(name: str, node: Any, describe: Any) -> None:
+        graph.add_node(name, traced("ops", name, node, describe))
+
+    def diagnosis(state: OpsState) -> str:
+        found = state["diagnosis"] or {}
+        source = "Known pattern" if found.get("engine") == "rules" else "AI"
+        return f"{source} diagnosis of {state['service_name']}, {round(found.get('confidence', 0) * 100)}% sure: {found.get('root_cause')}"
+
+    add("route_event", route_event_node, lambda s: f"Picked up {s['event_type']} for {s['service_name']}.")
+    add("trigger_deploy", trigger_deploy_node, lambda s: (
+        f"Started deployment {s['deployment_id']} of {s['service_name']} at {s['commit_id'][:7]}."))
+    add("fetch_logs", fetch_logs_node, lambda s: (
+        f"Read {len((s['error_logs'] or '').splitlines())} log lines from {s['deployment_id']}."))
+    add("diagnose", diagnose_node, diagnosis)
+    add("notify_failure", notify_failure_node, lambda s: (
+        "Told the developer and the ops channel. "
+        + ("Rolled back automatically." if s["rolled_back"] else "Not sure enough to roll back, so a person decides.")))
+    add("escalate", escalate_node, lambda s: (
+        f"{s['service_name']} failed {s['failure_count']} times in a row. Escalated to the team lead."))
+    add("resolve", resolve_node, lambda s: (
+        f"{s['service_name']} is live. Resolved ticket {s.get('jira_ticket_key') or 'none'}."))
+    add("error_handler", error_handler_node, lambda s: "Stopped because of an unknown event.")
 
     graph.set_entry_point("route_event")
 
@@ -301,6 +323,7 @@ async def run_ops(event: dict[str, Any]) -> dict[str, Any]:
         "failure_count": payload.get("failure_count", 0),
         "deploy_start_time": payload.get("deploy_start_time", ""),
         "slack_notified": False,
+        "rolled_back": False,
         "error": None,
     }
 
@@ -308,27 +331,47 @@ async def run_ops(event: dict[str, Any]) -> dict[str, Any]:
     return await app.ainvoke(initial)
 
 
+def handle_event(event: dict[str, Any]) -> None:
+    """Run the ops agent for one event, adding who to tell and the failure streak."""
+    payload = dict(event["payload"])
+    kind = event["event_type"]
+    service = payload.get("service_name", "")
+    state = get_state()
+    streak_id = f"failures#{service}"
+
+    if kind in ("deploy.failed", "deploy.succeeded"):
+        graph = get_graph()
+        try:
+            owner = graph.get_service_owner(service)
+        finally:
+            graph.close()
+        payload.setdefault("developer_slack_id", owner.get("slack_user_id", ""))
+        payload.setdefault("team_lead_slack_id", owner.get("slack_channel_id", ""))
+    if kind == "deploy.failed":
+        saved = state.get_agent_checkpoint(streak_id)
+        payload["failure_count"] = int(saved["data"].get("count", 0)) if saved else 0
+
+    result = asyncio.run(run_ops({**event, "payload": payload}))
+    if result.get("error"):
+        raise RuntimeError(result["error"])
+
+    if kind == "deploy.failed":
+        state.save_agent_checkpoint(streak_id, {"count": result["failure_count"]})
+        if get_settings().SANDBOX:
+            from shared import pg
+            pg.save_artifact("deploy", result["deployment_id"], {"diagnosis": result["diagnosis"]})
+    elif kind == "deploy.succeeded":
+        state.save_agent_checkpoint(streak_id, {"count": 0})
+    elif kind == "deploy.triggered" and get_settings().SANDBOX:
+        from shared.sandbox import report_deployment
+        report_deployment(result)
+
+
 if __name__ == "__main__":
-    import threading
     from shared.kafka_utils import KaosConsumer
 
     logger.info("Starting Ops Agent consumer...")
 
     OPS_TOPICS = ["deploy.triggered", "deploy.failed", "deploy.succeeded"]
 
-    def handler(event: dict[str, Any]) -> None:
-        asyncio.run(run_ops(event))
-
-    def run_consumer(topic: str) -> None:
-        logger.info("Ops Agent subscribing to %s", topic)
-        consumer = KaosConsumer(topic=topic, group_id="artilery-ops-agent")
-        consumer.consume(handler)
-
-    threads = []
-    for topic in OPS_TOPICS:
-        t = threading.Thread(target=run_consumer, args=(topic,), daemon=True)
-        t.start()
-        threads.append(t)
-
-    for t in threads:
-        t.join()
+    KaosConsumer(topic=OPS_TOPICS, group_id="artilery-ops-agent").consume(handle_event)

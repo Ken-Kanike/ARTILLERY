@@ -34,7 +34,7 @@ class TestReviewAgentIntegration:
             },
         }
 
-    @patch("agents.review.agent.DynamoClient")
+    @patch("agents.review.agent.get_state")
     @patch("agents.review.tools.assign_reviewer", new_callable=AsyncMock)
     @patch("agents.review.tools.notify_reviewer_slack", new_callable=AsyncMock)
     def test_pr_opened_assigns_reviewer(self, mock_notify, mock_assign, mock_dynamo_cls, pr_opened_event) -> None:

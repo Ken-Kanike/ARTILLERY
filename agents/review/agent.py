@@ -16,9 +16,9 @@ from typing import Any, Optional, TypedDict
 from langgraph.graph import END, StateGraph
 
 from agents.review import tools
-from shared.config import get_settings
-from shared.dynamo_utils import DynamoClient
+from shared.backends import get_state
 from shared.kafka_utils import KaosProducer
+from shared.trace import traced
 
 logger = logging.getLogger("artilery.review.agent")
 LOG_FORMAT = "%(asctime)s | %(name)s | %(levelname)s | %(message)s"
@@ -56,7 +56,7 @@ async def route_event_node(state: ReviewState) -> ReviewState:
 
     saved: dict[str, Any] = {}
     try:
-        saved = DynamoClient().get_pr_state(state["pr_number"], state["service_name"]) or {}
+        saved = get_state().get_pr_state(state["pr_number"], state["service_name"]) or {}
     except Exception as exc:
         logger.warning("REVIEW | Could not load PR state | pr=#%d | error=%s", state["pr_number"], exc)
 
@@ -142,7 +142,7 @@ async def sync_integrations_node(state: ReviewState) -> ReviewState:
 async def save_state_node(state: ReviewState) -> ReviewState:
     logger.info("REVIEW | Entering node: save_state | pr=#%d", state["pr_number"])
     try:
-        dynamo = DynamoClient()
+        dynamo = get_state()
         reviewer = state.get("reviewer") or {}
         dynamo.save_pr_state(state["pr_number"], state["service_name"], {
             "pr_title": state["pr_title"],
@@ -173,7 +173,7 @@ async def handle_approval_node(state: ReviewState) -> ReviewState:
 
         # GitHub reports both the approval and the merge of one PR, and both
         # arrive here as pr.approved. Deploy each head commit only once.
-        dynamo = DynamoClient()
+        dynamo = get_state()
         deploy_key = (
             f"deploy#{state['repo_full_name'] or state['service_name']}"
             f"#{state['pr_number']}#{state['head_sha'] or state['commit_id']}"
@@ -218,6 +218,7 @@ async def handle_changes_node(state: ReviewState) -> ReviewState:
         )
         if state.get("jira_ticket_key"):
             await tools.update_jira_pr_status(state["jira_ticket_key"], "Changes Requested", state["pr_url"], reviewer.get("reviewer_name", ""))
+        get_state().update_pr_state(state["pr_number"], state["service_name"], {"status": "changes requested"})
         return {**state, "error": None}
     except Exception as exc:
         return {**state, "error": str(exc)}
@@ -226,7 +227,7 @@ async def handle_changes_node(state: ReviewState) -> ReviewState:
 async def error_handler_node(state: ReviewState) -> ReviewState:
     new_retry = state["retry_count"] + 1
     logger.error("REVIEW | Error handler | pr=#%d | error=%s | retry=%d", state["pr_number"], state["error"], new_retry)
-    return {**state, "retry_count": new_retry, "error": None}
+    return {**state, "retry_count": new_retry}  # keep the error so the event is retried
 
 
 # ── Routing ──────────────────────────────────────────────────────────────────
@@ -251,14 +252,24 @@ def should_continue(state: ReviewState) -> str:
 def compile() -> Any:
     graph = StateGraph(ReviewState)
 
-    graph.add_node("route_event", route_event_node)
-    graph.add_node("assign_reviewer", assign_reviewer_node)
-    graph.add_node("notify_reviewer", notify_reviewer_node)
-    graph.add_node("sync_integrations", sync_integrations_node)
-    graph.add_node("save_state", save_state_node)
-    graph.add_node("handle_approval", handle_approval_node)
-    graph.add_node("handle_changes", handle_changes_node)
-    graph.add_node("error_handler", error_handler_node)
+    def add(name: str, node: Any, describe: Any) -> None:
+        graph.add_node(name, traced("review", name, node, describe))
+
+    def reviewer(state: ReviewState) -> str:
+        return (state.get("reviewer") or {}).get("reviewer_name") or "nobody"
+
+    add("route_event", route_event_node, lambda s: f"Picked up PR #{s['pr_number']}, {s['pr_title']}.")
+    add("assign_reviewer", assign_reviewer_node, lambda s: (
+        f"Assigned {reviewer(s)} to PR #{s['pr_number']}, matched on skills and free time."))
+    add("notify_reviewer", notify_reviewer_node, lambda s: f"Messaged {reviewer(s)} on Slack.")
+    add("sync_integrations", sync_integrations_node, lambda s: (
+        f"Linked PR #{s['pr_number']} to ticket {s.get('jira_ticket_key') or 'none'}."))
+    add("save_state", save_state_node, lambda s: f"PR #{s['pr_number']} is waiting for review by {reviewer(s)}.")
+    add("handle_approval", handle_approval_node, lambda s: (
+        f"PR #{s['pr_number']} was approved. Deployment of {s['service_name']} requested."))
+    add("handle_changes", handle_changes_node, lambda s: (
+        f"{reviewer(s)} asked for changes on PR #{s['pr_number']}. Told the author."))
+    add("error_handler", error_handler_node, lambda s: "Review stopped because of an error.")
 
     graph.set_entry_point("route_event")
     graph.add_conditional_edges("route_event", route_by_event, {"assign": "assign_reviewer", "approve": "handle_approval", "changes": "handle_changes"})
@@ -282,7 +293,7 @@ async def run_review(event: dict[str, Any]) -> ReviewState:
         "pr_title": payload.get("pr_title", ""),
         "pr_url": payload.get("pr_url", ""),
         "pr_author_login": pr_author.get("login", "") if isinstance(pr_author, dict) else str(pr_author),
-        "pr_author_slack_id": "",
+        "pr_author_slack_id": pr_author.get("slack_id", "") if isinstance(pr_author, dict) else "",
         "repo_full_name": payload.get("repo_full_name", ""),
         "commit_id": payload.get("commit_id", ""),
         "head_sha": payload.get("head_sha", ""),
@@ -302,30 +313,19 @@ async def run_review(event: dict[str, Any]) -> ReviewState:
     return await app.ainvoke(initial)
 
 
+def handle_event(event: dict[str, Any]) -> None:
+    """Run the review agent for one event."""
+    result = asyncio.run(run_review(event))
+    if result.get("error"):
+        # Raising hands the event to the consumer's retry and dead letter queue.
+        raise RuntimeError(result["error"])
+
+
 if __name__ == "__main__":
-    import threading
     from shared.kafka_utils import KaosConsumer
 
     logger.info("Starting Review Agent consumer...")
 
     REVIEW_TOPICS = ["pr.opened", "pr.reviewed", "pr.approved"]
 
-    def handler(event: dict[str, Any]) -> None:
-        result = asyncio.run(run_review(event))
-        if result.get("error"):
-            # Raising hands the event to the consumer's retry and dead letter queue.
-            raise RuntimeError(result["error"])
-
-    def run_consumer(topic: str) -> None:
-        logger.info("Review Agent subscribing to %s", topic)
-        consumer = KaosConsumer(topic=topic, group_id="artilery-review-agent")
-        consumer.consume(handler)
-
-    threads = []
-    for topic in REVIEW_TOPICS:
-        t = threading.Thread(target=run_consumer, args=(topic,), daemon=True)
-        t.start()
-        threads.append(t)
-
-    for t in threads:
-        t.join()
+    KaosConsumer(topic=REVIEW_TOPICS, group_id="artilery-review-agent").consume(handle_event)

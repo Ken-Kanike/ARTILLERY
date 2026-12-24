@@ -23,8 +23,7 @@ from langgraph.graph import END, StateGraph
 
 from agents.chatbot import intent_classifier, retrievers
 from agents.chatbot import tools as chat_tools
-from shared.config import get_settings
-from shared.dynamo_utils import DynamoClient
+from shared.backends import get_state
 
 logger = logging.getLogger("artilery.chatbot.agent")
 LOG_FORMAT = "%(asctime)s | %(name)s | %(levelname)s | %(message)s"
@@ -78,20 +77,20 @@ async def retrieve_node(state: ChatState) -> ChatState:
             neo4j_text = await retrievers.retrieve_from_neo4j(query, intent, entities)
             if neo4j_text:
                 context_parts.append(neo4j_text)
-                sources.append("Neo4j Knowledge Graph")
+                sources.append("Organization graph")
 
         elif data_source == "dynamo":
             dynamo_text = await retrievers.retrieve_from_dynamo(query, intent, entities)
             if dynamo_text:
                 context_parts.append(dynamo_text)
-                sources.append("DynamoDB State Store")
+                sources.append("Pull request and deploy state")
 
         # Vector search — always add for deployment/issue queries
         if data_source == "vector_search" or intent in ("deployment_history", "recent_issues", "general"):
             vector_text = await retrievers.retrieve_from_vector_store(query, entities)
             if vector_text and "No relevant events" not in vector_text:
                 context_parts.append(vector_text)
-                sources.append("ChromaDB Event Archive")
+                sources.append("Agent activity")
 
     except Exception as exc:
         logger.warning("CHATBOT | Retrieval error: %s", exc)
@@ -124,21 +123,14 @@ async def generate_answer_node(state: ChatState) -> ChatState:
 
 
 async def format_response_node(state: ChatState) -> ChatState:
-    """Format the answer into clean markdown with source citations."""
-    answer = state["answer"]
-    sources = state.get("sources", [])
-
-    if sources:
-        citation = "\n\n---\n📚 **Sources:** " + ", ".join(sources)
-        answer = answer.rstrip() + citation
-
-    return {**state, "answer": answer}
+    """Tidy the answer. Sources travel separately, so the UI can show them."""
+    return {**state, "answer": state["answer"].strip()}
 
 
 async def save_history_node(state: ChatState) -> ChatState:
     """Save the conversation turn to DynamoDB."""
     try:
-        dynamo = DynamoClient()
+        dynamo = get_state()
         dynamo.save_chat_turn(state["session_id"], "user", state["user_query"])
         dynamo.save_chat_turn(state["session_id"], "assistant", state["answer"])
     except Exception as exc:

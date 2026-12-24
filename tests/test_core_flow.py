@@ -12,6 +12,7 @@ import math
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import boto3
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from moto import mock_aws
@@ -23,7 +24,9 @@ from agents.review.agent import run_review
 from agents.triage.agent import run_triage
 from api.main import app
 from shared.config import ArtilerySettings
-from shared.llm import parse_json_response
+from shared.llm import LLMUnavailable, _invoke_gemini, parse_json_response
+from shared.log_rules import diagnose
+from shared.sandbox import redact
 from shared.vector_store import VectorStore
 
 PR = {
@@ -137,7 +140,7 @@ def test_notion_failure_creates_one_jira_ticket() -> None:
     neo4j = MagicMock()
     neo4j.return_value.get_service_owner.return_value = {"slack_user_id": "U1"}
     with (
-        patch("agents.triage.agent.Neo4jClient", neo4j),
+        patch("agents.triage.agent.get_graph", neo4j),
         patch("agents.triage.tools.create_jira_ticket", jira),
         patch("agents.triage.tools.create_notion_page", notion),
         patch("agents.triage.tools.send_slack_dm", AsyncMock(return_value=True)),
@@ -177,3 +180,35 @@ def test_webhook_refuses_events_when_secret_missing_in_production() -> None:
     with patch("api.routers.github.get_settings", return_value=settings):
         response = TestClient(app).post("/webhook/github", json={}, headers={"X-GitHub-Event": "ping"})
     assert response.status_code == 503
+
+
+def call_gemini(response: httpx.Response) -> tuple[str, dict]:
+    post = AsyncMock(return_value=response)
+    settings = MagicMock(GEMINI_API_KEY="k", GEMINI_MODEL="gemini-test")
+    with patch("httpx.AsyncClient.post", post), patch("shared.llm.get_settings", return_value=settings):
+        return asyncio.run(_invoke_gemini("hi", "be brief", 100, 0.1, True)), post.call_args.kwargs
+
+
+def test_gemini_reply_is_joined_without_thoughts() -> None:
+    parts = [{"text": "hmm", "thought": True}, {"text": "a"}, {"text": "b"}]
+    text, sent = call_gemini(httpx.Response(200, json={"candidates": [{"content": {"parts": parts}}]}))
+    assert text == "ab"
+    assert sent["json"]["generationConfig"]["responseMimeType"] == "application/json"
+
+
+@pytest.mark.parametrize("response", [httpx.Response(429, json={}), httpx.Response(200, json={"candidates": []})])
+def test_gemini_failure_is_reported_as_unavailable(response) -> None:
+    with pytest.raises(LLMUnavailable):
+        call_gemini(response)
+
+
+def test_sandbox_drops_real_credentials() -> None:
+    settings = ArtilerySettings(_env_file=None, SANDBOX=True, DATABASE_URL="postgresql://x",
+                                SLACK_BOT_TOKEN="a", JIRA_API_TOKEN="b", NOTION_TOKEN="c", AWS_SECRET_ACCESS_KEY="d")
+    assert not any([settings.SLACK_BOT_TOKEN, settings.JIRA_API_TOKEN, settings.NOTION_TOKEN, settings.AWS_SECRET_ACCESS_KEY])
+
+
+def test_redaction_keeps_the_useful_part_of_a_log() -> None:
+    log = redact('DB_PASSWORD="hunter22" Bearer abcdefghijkl jane@corp.dev\nERROR bind: address already in use')
+    assert not any(s in log for s in ("hunter22", "abcdefghijkl", "jane@corp.dev"))
+    assert diagnose(log)["confidence"] > 0.9
