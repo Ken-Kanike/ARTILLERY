@@ -67,6 +67,14 @@ class ArtilerySettings(BaseSettings):
         default=False,
         description="Run the agents inside the API process instead of `python -m shared.worker`",
     )
+    RENDER_EXTERNAL_URL: Optional[str] = Field(
+        default=None,
+        description="This server's public address. Render sets it by itself",
+    )
+    KEEP_AWAKE: bool = Field(
+        default=True,
+        description="On Render, visit our own address every 10 minutes so a free service does not go to sleep",
+    )
     ALLOWED_ORIGINS: str = Field(
         default="*",
         description="Comma-separated origins allowed to call the API from a browser",
