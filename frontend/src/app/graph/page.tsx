@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { API_URL } from "@/lib/api";
 import {
   ArrowRight,
   Box,
@@ -32,7 +33,7 @@ interface GraphData {
   edges: GraphEdge[];
 }
 
-const API = "http://localhost:8001";
+const API = API_URL;
 
 const labelColors: Record<string, { bg: string; border: string; text: string }> = {
   Service: { bg: "#eff6ff", border: "#bfdbfe", text: "#1e40af" },

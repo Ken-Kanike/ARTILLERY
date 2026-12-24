@@ -18,8 +18,9 @@ import {
   XCircle,
 } from "lucide-react";
 import { useState } from "react";
+import { API_URL } from "@/lib/api";
 
-const webhookEndpoint = "http://localhost:8001/webhook/github";
+const webhookEndpoint = `${API_URL}/webhook/github`;
 
 const pullRequests = [
   {

@@ -26,8 +26,8 @@ const integrations = [
     color: "#1e40af",
     bg: "#eff6ff",
     config: [
-      { label: "Bot Token", value: "xoxb-1090...UqmH", masked: true },
-      { label: "Channel", value: "#general (C0B2CED6DR8)" },
+      { label: "Bot Token", value: "Set on the server" },
+      { label: "Channel", value: "Set on the server" },
     ],
     usedBy: ["Triage Agent", "Review Agent", "Ops Agent"],
     lastActivity: "2 min ago",
@@ -40,9 +40,9 @@ const integrations = [
     color: "#1e40af",
     bg: "#eff6ff",
     config: [
-      { label: "Instance", value: "swarnim29.atlassian.net" },
+      { label: "Instance", value: "Set on the server" },
       { label: "Project", value: "ART" },
-      { label: "Auth", value: "API Token (swarnimbane1234@gmail.com)", masked: true },
+      { label: "Auth", value: "API token, set on the server" },
     ],
     usedBy: ["Triage Agent"],
     lastActivity: "5 min ago",
@@ -56,7 +56,7 @@ const integrations = [
     bg: "#f8fafc",
     config: [
       { label: "Database", value: "Artilery Bug Tracker" },
-      { label: "Token", value: "ntn_6454...8gTf", masked: true },
+      { label: "Token", value: "Set on the server" },
     ],
     usedBy: ["Triage Agent"],
     lastActivity: "5 min ago",

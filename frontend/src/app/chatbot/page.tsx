@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect } from "react";
 import { ArrowUp, Bot, Loader2, User, Database, Search } from "lucide-react";
 import ReactMarkdown from "react-markdown";
+import { API_URL } from "@/lib/api";
 
 interface Message {
   role: "user" | "assistant";
@@ -24,6 +25,7 @@ export default function ChatbotPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const sessionId = useRef("");
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -42,12 +44,13 @@ export default function ChatbotPage() {
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
     setLoading(true);
+    sessionId.current ||= crypto.randomUUID();
 
     try {
-      const res = await fetch("http://localhost:8001/chat", {
+      const res = await fetch(`${API_URL}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query, session_id: "dashboard" }),
+        body: JSON.stringify({ query, session_id: sessionId.current }),
       });
 
       if (!res.ok) throw new Error("API error");
