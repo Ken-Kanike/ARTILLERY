@@ -9,6 +9,7 @@ const PAGES = [
   ["/events", "Event log"],
   ["/graph", "Organization"],
   ["/chatbot", "Ask"],
+  ["/models", "Models"],
   ["/agents", "How it works"],
 ];
 
@@ -37,7 +38,7 @@ export function Header() {
       {status !== "ready" && (
         <p className="notice" role="status">
           {status === "starting"
-            ? "Connecting. The server sleeps when nobody is here, so the first visit can take a minute."
+            ? "Connecting. If the server was asleep, the first visit can take a minute."
             : "The server is not answering. Trying again every few seconds."}
         </p>
       )}

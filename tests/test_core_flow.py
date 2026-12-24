@@ -19,13 +19,15 @@ from moto import mock_aws
 
 from agents.chatbot import retrievers
 from agents.ops.agent import run_ops
-from agents.ops.tools import diagnose_with_bedrock
+from agents.ops.tools import diagnose_with_bedrock, tidy_diagnosis
 from agents.review.agent import run_review
 from agents.triage.agent import run_triage
-from api.main import app
+from api.main import app, keep_awake
+from shared import context, visitor_keys
 from shared.config import ArtilerySettings
-from shared.llm import LLMUnavailable, _invoke_gemini, parse_json_response
+from shared.llm import LLMUnavailable, invoke_llm, parse_json_response
 from shared.log_rules import diagnose
+from shared.providers import PROVIDERS, Connection, ProviderError, clean_base_url, list_models, public_address
 from shared.sandbox import redact
 from shared.vector_store import VectorStore
 
@@ -182,24 +184,80 @@ def test_webhook_refuses_events_when_secret_missing_in_production() -> None:
     assert response.status_code == 503
 
 
-def call_gemini(response: httpx.Response) -> tuple[str, dict]:
-    post = AsyncMock(return_value=response)
-    settings = MagicMock(GEMINI_API_KEY="k", GEMINI_MODEL="gemini-test")
-    with patch("httpx.AsyncClient.post", post), patch("shared.llm.get_settings", return_value=settings):
-        return asyncio.run(_invoke_gemini("hi", "be brief", 100, 0.1, True, "k")), post.call_args.kwargs
+def test_a_failing_key_is_reported_and_then_forgotten_about() -> None:
+    connection = Connection(PROVIDERS["groq"], "k" * 20)
+    visitor_keys.save("s", connection, ["m"])
+    assert visitor_keys.choose("s", connection, "m")
+    settings = MagicMock(SANDBOX=True)
+    with context.event_context({"session_id": "s", "payload": {}}), patch("shared.llm.get_settings", return_value=settings):
+        with patch("shared.llm.complete", AsyncMock(side_effect=ProviderError("no quota"))), pytest.raises(LLMUnavailable):
+            asyncio.run(invoke_llm("hi"))
+        assert visitor_keys.get("s").problem == "no quota"
+        with patch("shared.llm.complete", AsyncMock(return_value="yes")):
+            assert asyncio.run(invoke_llm("hi")) == "yes"
+        assert visitor_keys.get("s").problem is None
+    visitor_keys.remove("s")
 
 
-def test_gemini_reply_is_joined_without_thoughts() -> None:
-    parts = [{"text": "hmm", "thought": True}, {"text": "a"}, {"text": "b"}]
-    text, sent = call_gemini(httpx.Response(200, json={"candidates": [{"content": {"parts": parts}}]}))
-    assert text == "ab"
-    assert sent["json"]["generationConfig"]["responseMimeType"] == "application/json"
+@pytest.mark.parametrize("address", [
+    "http://api.example.com", "https://user:pw@example.com", "https://example.com:8443", "https://example.com/v1?x=1",
+    "https://[::1", "https://exa mple.com", "ftp://example.com", "", "https://example.com/v1/{x}",
+])
+def test_unsafe_provider_addresses_are_refused(address) -> None:
+    with pytest.raises(ProviderError):
+        clean_base_url(address)
 
 
-@pytest.mark.parametrize("response", [httpx.Response(429, json={}), httpx.Response(200, json={"candidates": []})])
-def test_gemini_failure_is_reported_as_unavailable(response) -> None:
-    with pytest.raises(LLMUnavailable):
-        call_gemini(response)
+def test_provider_address_is_tidied() -> None:
+    assert clean_base_url(" https://API.example.com/v1/chat/completions/ ") == "https://api.example.com/v1"
+
+
+@pytest.mark.parametrize("found", [
+    ["127.0.0.1"], ["10.0.0.5"], ["169.254.169.254"], ["100.64.0.1"], ["192.168.1.1"], ["0.0.0.0"], ["224.0.0.1"],
+    ["8.8.8.8", "10.0.0.5"], [],
+])
+def test_provider_address_inside_a_private_network_is_refused(found) -> None:
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", (ip, 443)) for ip in found]), pytest.raises(ProviderError):
+        public_address("sneaky.example.com")
+
+
+def test_custom_provider_connects_to_the_address_that_was_checked() -> None:
+    seen = []
+
+    async def answer(self, request):
+        seen.append(request)
+        return httpx.Response(302, headers={"location": "http://169.254.169.254/"})
+
+    connection = Connection(PROVIDERS["custom"], "k" * 20, "https://api.example.com/v1")
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 443))]), \
+            patch("httpx.AsyncHTTPTransport.handle_async_request", answer), pytest.raises(ProviderError):
+        asyncio.run(list_models(connection))
+    assert len(seen) == 1, "redirects are not followed"
+    assert seen[0].url.host == "8.8.8.8" and seen[0].headers["host"] == "api.example.com"
+    assert seen[0].extensions["sni_hostname"] == "api.example.com"
+
+
+@pytest.mark.parametrize("raw,confidence", [("95%", 0.95), (90, 0.9), (0.4, 0.4)])
+def test_model_confidence_is_understood(raw, confidence) -> None:
+    assert tidy_diagnosis({"confidence": raw})["confidence"] == confidence
+
+
+def test_nonsense_confidence_never_triggers_a_rollback() -> None:
+    for raw in ("very", "nan", -1, 1000):
+        with pytest.raises(ValueError):
+            tidy_diagnosis({"confidence": raw, "auto_fixable": True})
+
+
+def test_health_checks_leave_the_database_asleep() -> None:
+    with patch("shared.pg.query", side_effect=AssertionError("touched the database")):
+        assert TestClient(app).get("/health").status_code == 200
+
+
+def test_a_free_server_keeps_itself_awake() -> None:
+    get = AsyncMock(side_effect=[httpx.ConnectError("blip"), None, asyncio.CancelledError()])
+    with patch("httpx.AsyncClient.get", get), patch("api.main.KEEP_AWAKE_SECONDS", 0), pytest.raises(asyncio.CancelledError):
+        asyncio.run(keep_awake("https://x.onrender.com/"))
+    assert get.call_args.args == ("https://x.onrender.com/health",)
 
 
 def test_sandbox_drops_real_credentials() -> None:

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import type { Stats } from "@/lib/api";
 import { useFetched } from "@/lib/use-fetched";
 
@@ -66,7 +67,11 @@ export default function HowItWorks() {
               {stats.ai_model
                 ? `Failed deploys and questions go to ${stats.ai_model}. When its daily budget runs out, known failure patterns take over.`
                 : "Without an AI model, failed deploys are matched against known failure patterns."}{" "}
-              {stats.own_key_model && `You can add your own Gemini key in the control room to use ${stats.own_key_model}.`}
+              {stats.own_keys && (
+                <>
+                  <Link href="/models">Add your own key</Link> to use Gemini, OpenAI, Groq, Grok, Claude and others.
+                </>
+              )}
             </p>
           </>
         )}
@@ -78,7 +83,7 @@ export default function HowItWorks() {
         <h2>What is kept</h2>
         <p>
           Your sandbox is private to this browser and expires after 24 hours. Things that look like passwords, keys or email
-          addresses are removed from what you type. If you add a Gemini key, it stays in the server&apos;s memory for this
+          addresses are removed from what you type. If you add an API key, it stays in the server&apos;s memory for this
           sandbox only and is dropped after an hour without use. It is never written to the database or the logs.
         </p>
         <h2>Run it on your own repository</h2>

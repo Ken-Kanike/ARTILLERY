@@ -34,23 +34,58 @@ GOOD_KEY = "visitor-key-" + "g" * 20
 SPENT_KEY = "visitor-key-" + "s" * 20
 
 
-class FakeGemini(BaseHTTPRequestHandler):
-    """Stands in for Google: accepts two keys, one of which has no quota left."""
+ANSWER = json.dumps({"root_cause": "Found by the model", "suggested_fix": ["Fix it", "Ship it"], "confidence": "95%",
+                     "auto_fixable": True, "action_items": "Check the port"})
+
+
+class FakeProviders(BaseHTTPRequestHandler):
+    """Stands in for every AI provider, and refuses requests that are not in that provider's format."""
 
     def _reply(self, status: int, body: dict) -> None:
         self.send_response(status)
         self.end_headers()
         self.wfile.write(json.dumps(body).encode())
 
+    def _key(self, provider: str) -> str:
+        if provider == "gemini":
+            return self.headers["x-goog-api-key"] or ""
+        if provider == "anthropic":
+            return (self.headers["anthropic-version"] and self.headers["x-api-key"]) or ""
+        return (self.headers["Authorization"] or "").removeprefix("Bearer ")
+
     def do_GET(self) -> None:  # noqa: N802
-        self._reply(200 if self.headers["x-goog-api-key"] in (GOOD_KEY, SPENT_KEY) else 400, {})
+        _, provider, path = self.path.split("?")[0].split("/", 2)
+        if provider == "openrouter" and path == "models":
+            return self._reply(200, {"data": [{"id": "some/model"}, {"id": "some/model:free"}]})
+        if self._key(provider) not in (GOOD_KEY, SPENT_KEY):
+            return self._reply(400 if provider == "gemini" else 401, {})
+        if provider == "custom":
+            return self._reply(404, {})
+        if provider == "gemini":
+            return self._reply(200, {"models": [
+                {"name": "models/gemini-9-pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-9-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-embedding-9", "supportedGenerationMethods": ["embedContent"]}]})
+        return self._reply(200, {"data": [{"id": "big-model"}, {"id": "whisper-large"}, {"id": "broken-model"}]})
 
     def do_POST(self) -> None:  # noqa: N802
-        self.rfile.read(int(self.headers["Content-Length"]))
-        if self.headers["x-goog-api-key"] != GOOD_KEY:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _, provider, path = self.path.split("/", 2)
+        if self._key(provider) != GOOD_KEY:
             return self._reply(429, {})
-        text = json.dumps({"root_cause": "Found by the model", "suggested_fix": "Fix it", "confidence": 0.95, "auto_fixable": True})
-        self._reply(200, {"candidates": [{"content": {"parts": [{"text": text}]}}]})
+        if body.get("model") == "broken-model":
+            return self._reply(400, {})
+        if provider == "gemini":
+            ok = path.endswith(":generateContent") and body["contents"][0]["parts"][0]["text"]
+            reply = {"candidates": [{"content": {"parts": [{"text": ANSWER}]}}]}
+        elif provider == "anthropic":
+            ok = path == "messages" and body["max_tokens"] and set(body) <= {"model", "max_tokens", "messages", "system"}
+            reply = {"content": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": ANSWER}]}
+        else:
+            limit = "max_tokens" if provider in ("openrouter", "custom") else "max_completion_tokens"
+            ok = path == "chat/completions" and set(body) == {"model", "messages", limit}
+            reply = {"choices": [{"message": {"content": f"<think>hm</think>{ANSWER}"}}]}
+        self._reply(200, reply) if ok else self._reply(422, {})
 
     def log_message(self, *args) -> None:
         pass
@@ -100,13 +135,13 @@ def base(request, tmp_path_factory):
     bus = request.param
     if bus == "kafka" and not KAFKA:
         pytest.skip("TEST_KAFKA is not set")
-    gemini = ThreadingHTTPServer(("127.0.0.1", 0), FakeGemini)
-    threading.Thread(target=gemini.serve_forever, daemon=True).start()
+    providers = ThreadingHTTPServer(("127.0.0.1", 0), FakeProviders)
+    threading.Thread(target=providers.serve_forever, daemon=True).start()
     env = {
         **os.environ, "SANDBOX": "true", "RUN_WORKERS": "true", "ARTILERY_ENV": "production",
         "DATABASE_URL": DATABASE, "EVENT_BUS": bus, "GRAPH_BACKEND": "memory", "GEMINI_API_KEY": "",
         "KAFKA_BOOTSTRAP_SERVERS": KAFKA or "", "CLIENT_IP_HEADER": "x-test-ip",
-        "GEMINI_BASE_URL": f"http://127.0.0.1:{gemini.server_port}", "ACTIONS_PER_HOUR": "500", "SLACK_BOT_TOKEN": "must-not-be-used",
+        "AI_STAND_IN_URL": f"http://127.0.0.1:{providers.server_port}", "ACTIONS_PER_HOUR": "500", "SLACK_BOT_TOKEN": "must-not-be-used",
     }
     if bus == "kafka" and os.getenv("TEST_NEO4J_URI"):
         env |= {
@@ -137,7 +172,7 @@ def base(request, tmp_path_factory):
     finally:
         process.terminate()
         process.wait(20)
-        gemini.shutdown()
+        providers.shutdown()
 
 
 @pytest.fixture
@@ -245,13 +280,38 @@ def last_diagnosis(visitor: Visitor) -> dict:
     return mine(visitor.wait(mine))[0]["diagnosis"]
 
 
-def test_visitor_can_bring_and_remove_a_gemini_key(visitor, base) -> None:
-    assert visitor.state()["ai"]["source"] == "rules"
-    assert visitor.post("/sandbox/ai-key", key=f" {GOOD_KEY} ")["source"] == "visitor"
-    assert last_diagnosis(visitor)["engine"] == "ai"
-    assert Visitor(base).state()["ai"]["source"] == "rules"
+def connect(visitor: Visitor, provider: str, key: str = GOOD_KEY, **extra) -> list[str]:
+    return visitor.post("/sandbox/ai/key", provider=provider, key=key, **extra)["connected"]["models"]
 
-    assert visitor.post("/sandbox/ai-key/remove")["source"] == "rules"
+
+@pytest.mark.parametrize("provider,models", [
+    ("gemini", ["gemini-9-flash-lite", "gemini-9-pro"]),
+    ("openai", ["big-model", "broken-model"]), ("groq", ["big-model", "broken-model"]),
+    ("xai", ["big-model", "broken-model"]), ("anthropic", ["big-model", "broken-model"]),
+    ("openrouter", ["some/model:free", "some/model"]), ("custom", []),
+])
+def test_every_provider_can_diagnose_with_a_visitors_key(visitor, provider, models) -> None:
+    extra = {"base_url": "https://api.example.com/v1/"} if provider == "custom" else {}
+    assert connect(visitor, provider, f" {GOOD_KEY} ", **extra) == models
+    assert visitor.state()["ai"]["source"] == "rules", "nothing is used before a model is chosen"
+    chosen = (models or ["typed-model"])[0]
+    visitor.post("/sandbox/ai/model", model=chosen)
+    ai = visitor.state()["ai"]
+    assert (ai["source"], ai["model"]) == ("visitor", chosen)
+    diagnosis = last_diagnosis(visitor)
+    assert diagnosis["engine"] == "ai" and diagnosis["confidence"] == 0.95
+    assert diagnosis["action_items"] == ["Check the port"] and diagnosis["remediation"] == "Fix it\nShip it"
+
+
+def test_a_visitors_key_is_private_and_leaves_no_trace(visitor, base) -> None:
+    connect(visitor, "openai")
+    visitor.post("/sandbox/ai/model", model="big-model")
+    assert last_diagnosis(visitor)["engine"] == "ai"
+    other = Visitor(base)
+    assert other.state()["ai"]["source"] == "rules" and other.http.get("/sandbox/ai").json()["connected"] is None
+
+    assert GOOD_KEY not in visitor.http.get("/sandbox/ai").text
+    assert visitor.post("/sandbox/ai/remove")["source"] == "rules"
     assert last_diagnosis(visitor)["engine"] == "rules"
 
     # The key must not have leaked anywhere it could be read later.
@@ -264,17 +324,32 @@ def test_visitor_can_bring_and_remove_a_gemini_key(visitor, base) -> None:
             assert found[0] == 0, table
 
 
-def test_bad_gemini_key_is_refused(visitor) -> None:
-    for key, message in (("short", "does not look like"), ("x" * 39, "did not accept")):
-        response = visitor.http.post("/sandbox/ai-key", json={"key": key})
-        assert response.status_code == 422 and message in response.json()["detail"]
+@pytest.mark.parametrize("body,message", [
+    ({"provider": "openai", "key": "short"}, "does not look like"),
+    ({"provider": "gemini", "key": "x" * 39}, "did not accept"),
+    ({"provider": "openrouter", "key": "x" * 39}, "did not accept"),
+    ({"provider": "custom", "key": GOOD_KEY, "base_url": "http://api.example.com"}, "https://"),
+])
+def test_bad_keys_and_addresses_are_refused(visitor, body, message) -> None:
+    response = visitor.http.post("/sandbox/ai/key", json=body)
+    assert response.status_code == 422 and message in response.json()["detail"]
     assert visitor.state()["ai"]["source"] == "rules"
 
 
-def test_spent_gemini_key_falls_back_to_rules_and_says_why(visitor) -> None:
-    visitor.post("/sandbox/ai-key", key=SPENT_KEY)
-    assert last_diagnosis(visitor)["engine"] == "rules"
-    assert "no quota" in visitor.state()["ai"]["problem"]
+def test_a_model_that_cannot_answer_is_not_selected(visitor) -> None:
+    assert visitor.http.post("/sandbox/ai/model", json={"model": "big-model"}).status_code == 409
+    connect(visitor, "groq")
+    visitor.post("/sandbox/ai/model", model="big-model")
+    for model, message in (("broken-model", "Choose another model"), ("not-listed", "from the list")):
+        response = visitor.http.post("/sandbox/ai/model", json={"model": model})
+        assert response.status_code == 422 and message in response.json()["detail"]
+    assert visitor.state()["ai"]["model"] == "big-model"
+
+
+def test_a_spent_key_says_so(visitor) -> None:
+    connect(visitor, "gemini", SPENT_KEY)
+    response = visitor.http.post("/sandbox/ai/model", json={"model": "gemini-9-pro"})
+    assert response.status_code == 422 and "no quota" in response.json()["detail"]
 
 
 def test_visitors_cannot_see_each_other(visitor, base) -> None:
@@ -306,5 +381,5 @@ def test_unchanged_state_is_cheap(visitor) -> None:
     revision = visitor.state()["revision"]
     assert visitor.http.get("/sandbox/state", params={"revision": revision}).json() == {
         "revision": revision, "changed": False,
-        "ai": {"source": "rules", "problem": None, "can_add_key": True},
+        "ai": {"source": "rules", "provider": None, "model": None, "problem": None, "can_add_key": True},
     }

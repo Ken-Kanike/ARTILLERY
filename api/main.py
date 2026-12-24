@@ -18,6 +18,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -36,6 +37,20 @@ logging.basicConfig(format=LOG_FORMAT, level=logging.INFO)
 settings = get_settings()
 
 
+KEEP_AWAKE_SECONDS = 600
+
+
+async def keep_awake(url: str) -> None:
+    """Visit our own public address, because Render stops free services after 15 quiet minutes."""
+    async with httpx.AsyncClient(timeout=30) as client:
+        while True:
+            await asyncio.sleep(KEEP_AWAKE_SECONDS)
+            try:
+                await client.get(f"{url.rstrip('/')}/health")
+            except httpx.HTTPError as exc:
+                logger.warning("API | Keep-awake visit failed | error=%s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Prepare storage, and run the agents here when configured to."""
@@ -46,8 +61,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         from shared.worker import Workers
         workers = Workers(in_api_process=settings.EVENT_BUS == "postgres")
     app.state.workers = workers
+    visits = None
+    if settings.KEEP_AWAKE and settings.RENDER_EXTERNAL_URL:
+        visits = asyncio.create_task(keep_awake(settings.RENDER_EXTERNAL_URL))
     logger.info("Artilery API started | bus=%s | sandbox=%s", settings.EVENT_BUS, settings.SANDBOX)
     yield
+    if visits:
+        visits.cancel()
     if workers:
         await asyncio.to_thread(workers.stop)
     pg.close()
@@ -87,16 +107,26 @@ async def log_requests(request: Request, call_next: Any) -> Response:
 # ── Health Check ─────────────────────────────────────────────────────────────
 @app.get("/health")
 def health_check() -> dict[str, str]:
-    """Healthy means the database answers and the agents are running."""
+    """Healthy means the agents are running.
+
+    This leaves the database out on purpose. Render asks every few seconds, and
+    each query would keep a serverless database from going to sleep.
+    """
+    workers = getattr(app.state, "workers", None)
+    if workers and not workers.alive():
+        raise HTTPException(503, "The agents are not running.")
+    return {"status": "ok", "version": app.version, "service": "artilery-api"}
+
+
+@app.get("/health/database")
+def database_check() -> dict[str, str]:
+    """Whether the database answers. For people to open, not for regular checks."""
     try:
         if pg.enabled():
             pg.query("SELECT 1")
     except Exception as exc:
         raise HTTPException(503, "The database is not reachable.") from exc
-    workers = getattr(app.state, "workers", None)
-    if workers and not workers.alive():
-        raise HTTPException(503, "The agents are not running.")
-    return {"status": "ok", "version": app.version, "service": "artilery-api"}
+    return {"status": "ok"}
 
 
 @app.get("/stats")
@@ -107,7 +137,7 @@ def stats() -> dict[str, Any]:
         "event_bus": settings.EVENT_BUS,
         "graph": settings.GRAPH_BACKEND,
         "ai_model": settings.GEMINI_MODEL if settings.GEMINI_API_KEY else None,
-        "own_key_model": settings.GEMINI_MODEL if settings.SANDBOX and settings.RUN_WORKERS else None,
+        "own_keys": settings.SANDBOX and settings.RUN_WORKERS,
         "agents": {
             a["agent"]: {
                 "processed": a["processed"], "failed": a["failed"],

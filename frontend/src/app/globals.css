@@ -60,7 +60,7 @@
     opacity: 0.5;
     cursor: default;
   }
-  input:not([type="checkbox"]),
+  input:not([type="checkbox"], [type="radio"]),
   select,
   textarea {
     display: block;
@@ -237,6 +237,61 @@
     gap: 0.6rem;
   }
 
+  /* Agent map */
+  .agent-map {
+    margin-bottom: 1.75rem;
+  }
+  .ask .agent-map {
+    margin-top: 2.5rem;
+  }
+  .agent-map svg {
+    width: 100%;
+    margin-top: 0.7rem;
+  }
+  .map-tall {
+    display: none;
+    max-width: 24rem;
+  }
+  .wire {
+    fill: none;
+    stroke: var(--seam);
+    stroke-width: 5;
+    transition: stroke 0.25s;
+  }
+  .wire-lit {
+    stroke: var(--blue);
+  }
+  .hub rect {
+    fill: var(--ink);
+  }
+  .hub text {
+    fill: #fff;
+    font-size: 16px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .agent rect {
+    fill: var(--plate);
+    stroke: var(--ink);
+    stroke-width: 2.5;
+  }
+  .agent text {
+    font-size: 15px;
+    fill: var(--soft);
+  }
+  .agent .agent-name {
+    font-size: 18px;
+    font-weight: 750;
+    fill: var(--ink);
+  }
+  .agent.signal-off .signal-lamp {
+    fill: var(--seam);
+  }
+  .signal-retrying .signal-lamp {
+    fill: var(--amber);
+    animation: blink 0.7s steps(2, jump-none) infinite;
+  }
+
   /* Controls and log */
   .desk {
     display: grid;
@@ -287,24 +342,74 @@
     color: var(--red);
   }
 
-  /* Own Gemini key */
+  /* AI model */
   .ai-key {
     margin-top: 2rem;
     padding-top: 1rem;
     border-top: 2px solid var(--ink);
   }
-  .ai-key > p {
+  .ai-key p {
     margin-top: 0.3rem;
+    overflow-wrap: anywhere;
   }
-  .ai-key form,
-  .ai-key > button {
-    margin-top: 0.9rem;
-  }
-  .ai-key a {
+  .ai-key a,
+  .models a {
     text-decoration: underline;
   }
   .ask .ai-key {
     margin-top: 3rem;
+  }
+  .models {
+    max-width: 46rem;
+  }
+  .models .now {
+    background: var(--plate);
+    padding: 0.8rem 1.15rem 0.65rem;
+    overflow-wrap: anywhere;
+  }
+  .models .now + .problem {
+    margin-top: 0.75rem;
+  }
+  .models form {
+    margin-top: 1.75rem;
+  }
+  .models form button {
+    justify-self: start;
+  }
+  .models h2 {
+    margin-top: 2.75rem;
+  }
+  .models h2 ~ p {
+    margin-top: 0.5rem;
+    max-width: 62ch;
+  }
+  legend {
+    font-weight: 700;
+  }
+  .choices {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 13.5rem), 1fr));
+    gap: 0.5rem;
+    margin-top: 0.3rem;
+  }
+  .choices label {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    min-height: 2.75rem;
+    padding: 0.5rem 0.8rem 0.4rem;
+    border: 2px solid var(--seam);
+    font-weight: 400;
+    line-height: 1.2;
+    cursor: pointer;
+  }
+  .choices label:hover {
+    border-color: var(--soft);
+  }
+  .choices label:has(:checked) {
+    border-color: var(--ink);
+    background: var(--plate);
+    font-weight: 700;
   }
 
   /* Results */
@@ -399,7 +504,9 @@
     margin-bottom: 1rem;
     font-weight: 400;
   }
-  .check input {
+  .check input,
+  .choices input {
+    flex: none;
     width: 1.2rem;
     height: 1.2rem;
     accent-color: var(--ink);
@@ -568,6 +675,12 @@
       display: block;
       max-width: 24rem;
       margin: 0 auto;
+    }
+    .map-wide {
+      display: none;
+    }
+    .map-tall {
+      display: block;
     }
     .log li {
       grid-template-columns: 4rem minmax(0, 1fr);

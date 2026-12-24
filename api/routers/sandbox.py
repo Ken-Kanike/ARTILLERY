@@ -7,11 +7,11 @@ deployments. The agents handle them exactly as they handle real events.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import secrets
 from typing import Any, Literal, Optional
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, SecretStr
 
@@ -19,7 +19,7 @@ from api.deps import limit, require_session
 from shared import context, org, pg, visitor_keys
 from shared.config import get_settings
 from shared.kafka_utils import KaosProducer
-from shared.llm import explain_gemini_error
+from shared.providers import PROVIDERS, Connection, ProviderError, clean_base_url, complete, list_models, valid_model
 from shared.sandbox import plan_deploy, redact
 
 router = APIRouter(prefix="/sandbox", tags=["Sandbox"])
@@ -54,7 +54,13 @@ class ReviewIn(BaseModel):
 
 
 class AiKeyIn(BaseModel):
+    provider: Literal["gemini", "openai", "groq", "xai", "anthropic", "openrouter", "custom"]
     key: SecretStr
+    base_url: str = Field(default="", max_length=300)
+
+
+class AiModelIn(BaseModel):
+    model: str = Field(max_length=150)
 
 
 class RedeployIn(BaseModel):
@@ -111,39 +117,75 @@ def get_state(revision: int = -1, session: str = Depends(require_session)) -> di
 
 
 def ai_status(session: str) -> dict[str, Any]:
-    """Who pays for this visitor's AI answers: they do, the site does, or nobody."""
+    """Which model answers this visitor, and who pays for it: they do, the site does, or nobody."""
     settings = get_settings()
-    own, problem = visitor_keys.status(session)
-    source = "visitor" if own else "site" if settings.GEMINI_API_KEY else "rules"
-    return {"source": source, "problem": problem, "can_add_key": settings.RUN_WORKERS}
+    entry = visitor_keys.get(session)
+    status = {"provider": None, "model": None, "problem": None, "can_add_key": settings.RUN_WORKERS}
+    if entry:
+        status |= {"provider": entry.connection.name, "model": entry.model, "problem": entry.problem}
+    if entry and entry.model:
+        return {"source": "visitor", **status}
+    if settings.GEMINI_API_KEY:
+        return {"source": "site", **status, "model": settings.GEMINI_MODEL}
+    return {"source": "rules", **status}
 
 
-@router.post("/ai-key")
-def add_ai_key(body: AiKeyIn, request: Request, session: str = Depends(require_session)) -> dict[str, Any]:
-    """Check a visitor's Gemini key with Google, then keep it in memory for this session."""
-    settings = get_settings()
-    if not settings.RUN_WORKERS:
+def keys_allowed() -> None:
+    if not get_settings().RUN_WORKERS:
         raise HTTPException(404, "This server cannot use visitors' own keys.")
-    limit(request, "key", 10)
+
+
+@router.get("/ai", dependencies=[Depends(keys_allowed)])
+def get_ai(session: str = Depends(require_session)) -> dict[str, Any]:
+    """The providers on offer, and what this visitor has connected. Never returns the key."""
+    entry = visitor_keys.get(session)
+    return {
+        "providers": [{"id": p.id, "name": p.name, "key_url": p.key_url} for p in PROVIDERS.values()],
+        "connected": entry and {
+            "id": entry.connection.provider.id, "name": entry.connection.name,
+            "models": entry.models, "model": entry.model,
+        },
+    }
+
+
+@router.post("/ai/key", dependencies=[Depends(keys_allowed)])
+def connect_ai(body: AiKeyIn, request: Request, session: str = Depends(require_session)) -> dict[str, Any]:
+    """Check a visitor's key with its provider, then keep it in memory for this session."""
+    limit(request, "key", 20)
     key = body.key.get_secret_value().strip()
-    if not re.fullmatch(r"[\w.-]{20,200}", key, re.ASCII):
-        raise HTTPException(422, "That does not look like a Gemini key. Copy the whole key and nothing else.")
+    if not re.fullmatch(r"[!-~]{8,500}", key):
+        raise HTTPException(422, "That does not look like an API key. Copy the whole key and nothing else.")
+    provider = PROVIDERS[body.provider]
     try:
-        # Looking up the model proves the key works without using any quota.
-        response = httpx.get(
-            f"{settings.GEMINI_BASE_URL}/v1beta/models/{settings.GEMINI_MODEL}",
-            headers={"x-goog-api-key": key}, timeout=15,
-        )
-    except httpx.HTTPError as exc:
-        raise HTTPException(502, "Google could not be reached to check the key. Try again.") from exc
-    if response.status_code != 200:
-        raise HTTPException(422, explain_gemini_error(response.status_code))
-    visitor_keys.save(session, key)
-    return ai_status(session)
+        address = clean_base_url(body.base_url) if provider.id == "custom" else ""
+        connection = Connection(provider, key, address)
+        models = asyncio.run(list_models(connection))
+    except ProviderError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    visitor_keys.save(session, connection, models)
+    return get_ai(session)
 
 
-@router.post("/ai-key/remove")
-def remove_ai_key(session: str = Depends(require_session)) -> dict[str, Any]:
+@router.post("/ai/model", dependencies=[Depends(keys_allowed)])
+def choose_ai_model(body: AiModelIn, request: Request, session: str = Depends(require_session)) -> dict[str, Any]:
+    """Use a model from now on, after it has answered one very short question."""
+    limit(request, "model", 40)
+    entry = visitor_keys.get(session)
+    if entry is None:
+        raise HTTPException(409, "The key is no longer held. Add it again.")
+    if not valid_model(body.model) or (entry.models and body.model not in entry.models):
+        raise HTTPException(422, "Choose a model from the list.")
+    try:
+        asyncio.run(complete(entry.connection, body.model, "Reply with the word OK.", max_tokens=16))
+    except ProviderError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if not visitor_keys.choose(session, entry.connection, body.model):
+        raise HTTPException(409, "The key changed in the meantime. Choose the model again.")
+    return get_ai(session)
+
+
+@router.post("/ai/remove")
+def disconnect_ai(session: str = Depends(require_session)) -> dict[str, Any]:
     visitor_keys.remove(session)
     return ai_status(session)
 

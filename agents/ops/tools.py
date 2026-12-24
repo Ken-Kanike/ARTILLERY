@@ -221,20 +221,33 @@ Analyze the failure and respond in this exact JSON format:
             except Exception:
                 pass
 
-        return {
-            "root_cause": diagnosis.get("root_cause", "Unknown"),
-            "remediation": diagnosis.get("suggested_fix", diagnosis.get("remediation", "")),
-            "confidence": float(diagnosis.get("confidence", 0.5)),
-            "auto_fixable": diagnosis.get("auto_fixable", False),
-            "severity": diagnosis.get("severity", "medium"),
-            "action_items": diagnosis.get("action_items", []),
-            "engine": "ai",
-        }
+        return {**tidy_diagnosis(diagnosis), "engine": "ai"}
 
     except Exception as exc:
         logger.warning("OPS | AI diagnosis unavailable, using rules | error=%s", exc)
         from shared.log_rules import diagnose
         return diagnose(error_logs)
+
+
+def tidy_diagnosis(raw: dict[str, Any]) -> dict[str, Any]:
+    """Models vary in how closely they follow the format, so settle every field's type."""
+    def text(value: Any) -> str:
+        return "\n".join(map(str, value)) if isinstance(value, list) else str(value or "")
+
+    items = raw.get("action_items") or []
+    confidence = float(str(raw.get("confidence", 0.5)).strip().rstrip("%"))
+    if confidence > 1:  # written as a percentage
+        confidence /= 100
+    if not 0 <= confidence <= 1:
+        raise ValueError("The model gave no usable confidence")
+    return {
+        "root_cause": text(raw.get("root_cause")) or "Unknown",
+        "remediation": text(raw.get("suggested_fix", raw.get("remediation"))),
+        "confidence": confidence,
+        "auto_fixable": raw.get("auto_fixable") is True,
+        "severity": text(raw.get("severity")) or "medium",
+        "action_items": [str(item) for item in items] if isinstance(items, list) else [str(items)],
+    }
 
 
 # ── Deployment Retry / Rollback ──────────────────────────────────────────────

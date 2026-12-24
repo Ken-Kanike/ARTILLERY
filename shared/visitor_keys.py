@@ -1,5 +1,5 @@
 """
-Artilery — Gemini keys that visitors bring themselves.
+Artilery — AI keys that visitors bring themselves.
 
 A key lives only in this process's memory: never in the database, the event
 queue or the logs. It is dropped after an hour without use, when the visitor
@@ -17,22 +17,26 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+from shared.providers import Connection
+
 IDLE_SECONDS = 3600
 MAX_KEYS = 2000
 
 
 @dataclass
-class _Entry:
-    key: str = field(repr=False)
-    expires: float
+class Entry:
+    connection: Connection
+    models: list[str] = field(repr=False)
+    expires: float = 0
+    model: Optional[str] = None  # nothing is sent to the provider until one is chosen
     problem: Optional[str] = None
 
 
-_entries: dict[str, _Entry] = {}
+_entries: dict[str, Entry] = {}
 _lock = threading.Lock()
 
 
-def _find(session: Optional[str]) -> Optional[_Entry]:
+def _find(session: Optional[str]) -> Optional[Entry]:
     entry = _entries.get(session or "")
     if entry and entry.expires < time.monotonic():
         del _entries[session or ""]
@@ -40,24 +44,41 @@ def _find(session: Optional[str]) -> Optional[_Entry]:
     return entry
 
 
-def save(session: str, key: str) -> None:
+def save(session: str, connection: Connection, models: list[str]) -> None:
     with _lock:
         now = time.monotonic()
         for old in [s for s, e in _entries.items() if e.expires < now]:
             del _entries[old]
-        if len(_entries) >= MAX_KEYS:
+        if session not in _entries and len(_entries) >= MAX_KEYS:
             del _entries[min(_entries, key=lambda s: _entries[s].expires)]
-        _entries[session] = _Entry(key, now + IDLE_SECONDS)
+        _entries[session] = Entry(connection, models, now + IDLE_SECONDS)
 
 
-def use(session: Optional[str]) -> Optional[str]:
-    """The visitor's key, if there is one. Using it keeps it for another hour."""
+def get(session: Optional[str]) -> Optional[Entry]:
+    """What this visitor connected, if anything."""
+    with _lock:
+        return _find(session)
+
+
+def use(session: Optional[str]) -> Optional[tuple[Connection, str]]:
+    """The visitor's connection and model, once both are set. Using it keeps it for another hour."""
     with _lock:
         entry = _find(session)
-        if entry is None:
+        if entry is None or entry.model is None:
             return None
         entry.expires = time.monotonic() + IDLE_SECONDS
-        return entry.key
+        return entry.connection, entry.model
+
+
+def choose(session: str, connection: Connection, model: str) -> bool:
+    """Set the model, unless the visitor changed or removed the key in the meantime."""
+    with _lock:
+        entry = _find(session)
+        if entry is None or entry.connection is not connection:
+            return False
+        entry.model, entry.problem = model, None
+        entry.expires = time.monotonic() + IDLE_SECONDS
+        return True
 
 
 def remove(session: str) -> None:
@@ -71,10 +92,3 @@ def report(session: Optional[str], problem: Optional[str]) -> None:
         entry = _find(session)
         if entry:
             entry.problem = problem
-
-
-def status(session: str) -> tuple[bool, Optional[str]]:
-    """Whether the visitor's key is held, and what went wrong with it last."""
-    with _lock:
-        entry = _find(session)
-        return entry is not None, entry.problem if entry else None
