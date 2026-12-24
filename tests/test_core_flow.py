@@ -1,0 +1,214 @@
+"""
+Artilery — Core flow tests.
+
+Run the agents against an in-memory DynamoDB (moto) instead of mocking state,
+so an event that relies on what an earlier event saved is really exercised.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import boto3
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from moto import mock_aws
+
+from agents.chatbot import retrievers
+from agents.ops.agent import run_ops
+from agents.ops.tools import diagnose_with_bedrock
+from agents.review.agent import run_review
+from agents.triage.agent import run_triage
+from api.main import app
+from shared.config import ArtilerySettings
+from shared.llm import LLMUnavailable, _invoke_gemini, parse_json_response
+from shared.log_rules import diagnose
+from shared.sandbox import redact
+from shared.vector_store import VectorStore
+
+PR = {
+    "pr_number": 47,
+    "pr_title": "Fix payment timeout",
+    "pr_url": "https://github.com/acme/payments/pull/47",
+    "pr_author": {"login": "alice"},
+    "service_name": "PaymentService",
+    "repo_full_name": "acme/payments",
+    "commit_id": "abc123",
+    "head_sha": "abc123",
+}
+
+
+@pytest.fixture
+def dynamo():
+    settings = ArtilerySettings(
+        _env_file=None, ARTILERY_ENV="production", DYNAMODB_ENDPOINT_URL=None,
+        DYNAMODB_TABLE_NAME="artilery_state",
+        AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
+    )
+    with mock_aws(), patch("shared.dynamo_utils.get_settings", return_value=settings):
+        boto3.client("dynamodb", region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test").create_table(
+            TableName="artilery_state",
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+            AttributeDefinitions=[{"AttributeName": n, "AttributeType": "S"} for n in ("pk", "sk")],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        yield
+
+
+@pytest.fixture
+def review(dynamo):
+    """Run review events with outside services stubbed; exposes what was called."""
+    stubs = MagicMock()
+    stubs.publish = MagicMock()
+    producer = MagicMock()
+    producer.return_value.__enter__.return_value.publish = stubs.publish
+    producer.return_value.__exit__.return_value = False
+    stubs.jira_status = AsyncMock(return_value=True)
+    stubs.notify_changes = AsyncMock(return_value=True)
+    with (
+        patch("agents.review.agent.KaosProducer", producer),
+        patch("agents.review.tools.assign_reviewer", AsyncMock(return_value={"reviewer_name": "Bob", "reviewer_slack_id": "U1"})),
+        patch("agents.review.tools.notify_reviewer_slack", AsyncMock(return_value=True)),
+        patch("agents.review.tools.ensure_jira_ticket", AsyncMock(return_value="ART-9")),
+        patch("agents.review.tools.create_notion_tracking_page", AsyncMock(return_value="page-1")),
+        patch("agents.review.tools.update_notion_pr_status", AsyncMock(return_value=True)),
+        patch("agents.review.tools.update_jira_pr_status", stubs.jira_status),
+        patch("agents.review.tools.notify_developer_changes_requested", stubs.notify_changes),
+    ):
+        stubs.run = lambda kind, **extra: asyncio.run(run_review({"event_type": kind, "payload": {**PR, **extra}}))
+        yield stubs
+
+
+def test_opened_then_approved_deploys_the_right_commit(review) -> None:
+    review.run("pr.opened")
+    result = review.run("pr.approved")
+
+    assert result["error"] is None
+    assert result["reviewer"]["reviewer_name"] == "Bob"
+    review.jira_status.assert_awaited_once_with("ART-9", "Approved", PR["pr_url"], "Bob")
+    payload = review.publish.call_args.kwargs["value"]
+    assert (payload["github_repo"], payload["commit_id"]) == ("acme/payments", "abc123")
+
+    # The published payload must be enough for the Ops agent to deploy.
+    trigger = AsyncMock(return_value={"deployment_id": "d-1"})
+    with patch("agents.ops.tools.trigger_codedeploy", trigger):
+        ops = asyncio.run(run_ops({"event_type": "deploy.triggered", "payload": payload}))
+    assert ops["deployment_id"] == "d-1"
+    assert trigger.call_args.kwargs["application_name"] == "PaymentService"
+    assert trigger.call_args.kwargs["commit_id"] == "abc123"
+
+
+def test_approval_and_merge_deploy_once(review) -> None:
+    review.run("pr.opened")
+    review.run("pr.approved")
+    review.run("pr.approved", commit_id="merge999")
+    assert review.publish.call_count == 1
+
+
+def test_failed_publish_can_be_retried(review) -> None:
+    review.publish.side_effect = [RuntimeError("kafka down"), None]
+    assert review.run("pr.approved")["error"] == "kafka down"
+    assert review.run("pr.approved")["error"] is None
+    assert review.publish.call_count == 2
+
+
+def test_changes_requested_without_saved_state(review) -> None:
+    assert review.run("pr.reviewed", changes_requested=True)["error"] is None
+    review.notify_changes.assert_awaited_once()
+
+
+def test_chatbot_finds_pr_by_number(review) -> None:
+    review.run("pr.opened")
+    answer = asyncio.run(retrievers.retrieve_from_dynamo("status of PR #47?", "pr_status", {}))
+    assert "Fix payment timeout" in answer and "Bob" in answer
+
+
+def test_deploy_without_commit_is_refused() -> None:
+    trigger = AsyncMock()
+    with patch("agents.ops.tools.trigger_codedeploy", trigger):
+        result = asyncio.run(run_ops({"event_type": "deploy.triggered", "payload": {"service_name": "S"}}))
+    assert "commit_id" in result["error"]
+    trigger.assert_not_called()
+
+
+def test_notion_failure_creates_one_jira_ticket() -> None:
+    jira = AsyncMock(return_value={"ticket_key": "ART-1", "ticket_url": "u"})
+    notion = AsyncMock(side_effect=[RuntimeError("down"), {"page_id": "p", "page_url": "u"}])
+    neo4j = MagicMock()
+    neo4j.return_value.get_service_owner.return_value = {"slack_user_id": "U1"}
+    with (
+        patch("agents.triage.agent.get_graph", neo4j),
+        patch("agents.triage.tools.create_jira_ticket", jira),
+        patch("agents.triage.tools.create_notion_page", notion),
+        patch("agents.triage.tools.send_slack_dm", AsyncMock(return_value=True)),
+        patch("agents.triage.tools.publish_ticket_created", AsyncMock()),
+    ):
+        result = asyncio.run(run_triage({"payload": {"bug_id": "B1", "service": "S"}}))
+    assert result["kafka_published"] is True
+    assert jira.await_count == 1
+    assert notion.await_count == 2
+
+
+@pytest.mark.parametrize("reply", [
+    '{"root_cause": "x"}',
+    '```json\n{"root_cause": "x"}\n```',
+    'Here you go:\n{"root_cause": "x"}\nUse {care}.',
+])
+def test_llm_json_is_parsed(reply: str) -> None:
+    assert parse_json_response(reply) == {"root_cause": "x"}
+
+
+def test_fenced_diagnosis_is_used() -> None:
+    reply = '```json\n{"root_cause": "port in use", "confidence": 0.9}\n```'
+    with patch("shared.llm.invoke_llm", AsyncMock(return_value=reply)), patch("shared.s3_utils.S3Client"):
+        assert asyncio.run(diagnose_with_bedrock("d-1", "log", "S"))["root_cause"] == "port in use"
+
+
+def test_fallback_embedding_ranks_shared_words_higher() -> None:
+    query, near, far = (VectorStore._hash_embedding(t) for t in (
+        "payment timeout", "timeout in payment checkout", "login page colour"))
+    dot = lambda a, b: sum(x * y for x, y in zip(a, b))
+    assert dot(query, near) > dot(query, far)
+    assert all(math.isfinite(x) for x in VectorStore._hash_embedding(""))
+
+
+def test_webhook_refuses_events_when_secret_missing_in_production() -> None:
+    settings = MagicMock(GITHUB_WEBHOOK_SECRET=None, is_local=False)
+    with patch("api.routers.github.get_settings", return_value=settings):
+        response = TestClient(app).post("/webhook/github", json={}, headers={"X-GitHub-Event": "ping"})
+    assert response.status_code == 503
+
+
+def call_gemini(response: httpx.Response) -> tuple[str, dict]:
+    post = AsyncMock(return_value=response)
+    settings = MagicMock(GEMINI_API_KEY="k", GEMINI_MODEL="gemini-test")
+    with patch("httpx.AsyncClient.post", post), patch("shared.llm.get_settings", return_value=settings):
+        return asyncio.run(_invoke_gemini("hi", "be brief", 100, 0.1, True)), post.call_args.kwargs
+
+
+def test_gemini_reply_is_joined_without_thoughts() -> None:
+    parts = [{"text": "hmm", "thought": True}, {"text": "a"}, {"text": "b"}]
+    text, sent = call_gemini(httpx.Response(200, json={"candidates": [{"content": {"parts": parts}}]}))
+    assert text == "ab"
+    assert sent["json"]["generationConfig"]["responseMimeType"] == "application/json"
+
+
+@pytest.mark.parametrize("response", [httpx.Response(429, json={}), httpx.Response(200, json={"candidates": []})])
+def test_gemini_failure_is_reported_as_unavailable(response) -> None:
+    with pytest.raises(LLMUnavailable):
+        call_gemini(response)
+
+
+def test_sandbox_drops_real_credentials() -> None:
+    settings = ArtilerySettings(_env_file=None, SANDBOX=True, DATABASE_URL="postgresql://x",
+                                SLACK_BOT_TOKEN="a", JIRA_API_TOKEN="b", NOTION_TOKEN="c", AWS_SECRET_ACCESS_KEY="d")
+    assert not any([settings.SLACK_BOT_TOKEN, settings.JIRA_API_TOKEN, settings.NOTION_TOKEN, settings.AWS_SECRET_ACCESS_KEY])
+
+
+def test_redaction_keeps_the_useful_part_of_a_log() -> None:
+    log = redact('DB_PASSWORD="hunter22" Bearer abcdefghijkl jane@corp.dev\nERROR bind: address already in use')
+    assert not any(s in log for s in ("hunter22", "abcdefghijkl", "jane@corp.dev"))
+    assert diagnose(log)["confidence"] > 0.9

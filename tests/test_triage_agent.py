@@ -109,7 +109,7 @@ class TestTriageAgentIntegration:
             },
         }
 
-    @patch("agents.triage.agent.Neo4jClient")
+    @patch("agents.triage.agent.get_graph")
     @patch("agents.triage.tools.create_jira_ticket", new_callable=AsyncMock)
     @patch("agents.triage.tools.create_notion_page", new_callable=AsyncMock)
     @patch("agents.triage.tools.send_slack_dm", new_callable=AsyncMock)

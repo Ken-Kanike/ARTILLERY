@@ -1,30 +1,23 @@
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
+import "@fontsource-variable/overpass";
+import "@fontsource/overpass-mono";
 import "./globals.css";
-import { Sidebar } from "@/components/sidebar";
-
-const inter = Inter({
-  subsets: ["latin"],
-  variable: "--font-inter",
-});
+import { Header } from "@/components/header";
+import { SessionProvider } from "@/lib/session";
 
 export const metadata: Metadata = {
-  title: "Artilery — Autonomous CI/CD Orchestration",
-  description: "AI-powered event-driven CI/CD platform with multi-agent orchestration",
+  title: "Artilery: agents that triage, review and deploy",
+  description: "Break a deploy and watch event-driven agents diagnose it, roll it back and tell the right people.",
 };
 
-export default function RootLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
+export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={inter.variable}>
-      <body className="flex min-h-screen bg-white">
-        <Sidebar />
-        <main className="flex-1 ml-[260px] min-h-screen">
-          {children}
-        </main>
+    <html lang="en">
+      <body>
+        <SessionProvider>
+          <Header />
+          <main>{children}</main>
+        </SessionProvider>
       </body>
     </html>
   );

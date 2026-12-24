@@ -25,66 +25,21 @@ from __future__ import annotations
 
 import logging
 import sys
-from datetime import datetime, timedelta, timezone
 
 from shared.config import get_settings
+from shared.org import (
+    DEVELOPERS, ON_CALL_ASSIGNMENTS, SERVICE_DEPENDENCIES, SERVICES, TEAMS, on_call_window,
+)
 
 logger = logging.getLogger("artilery.scripts.seed_neo4j")
 LOG_FORMAT = "%(asctime)s | %(name)s | %(levelname)s | %(message)s"
 logging.basicConfig(format=LOG_FORMAT, level=logging.INFO)
 
-# ── Seed Data ────────────────────────────────────────────────────────────────
-
-TEAMS = [
-    {"id": "team-backend", "name": "Backend", "slack_channel_id": "C0AS97KE5QA"},
-    {"id": "team-platform", "name": "Platform", "slack_channel_id": "C0AS97KE5QA"},
-    {"id": "team-frontend", "name": "Frontend", "slack_channel_id": "C0AS97KE5QA"},
-]
-
-DEVELOPERS = [
-    {"id": "dev-001", "name": "Swarnim Bane", "slack_user_id": "U0ARTPL5MPH", "email": "swarnim.bane@company.com", "jira_account_id": "jira-swarnim-001", "team": "Backend", "skills": ["Python", "Kafka", "PostgreSQL"]},
-    {"id": "dev-002", "name": "Arjun Mehta", "slack_user_id": "U0ARTPL5MPH", "email": "arjun.mehta@company.com", "jira_account_id": "jira-arjun-002", "team": "Backend", "skills": ["Python", "Java", "Redis"]},
-    {"id": "dev-003", "name": "Priya Sharma", "slack_user_id": "U0ARTPL5MPH", "email": "priya.sharma@company.com", "jira_account_id": "jira-priya-003", "team": "Platform", "skills": ["DevOps", "Terraform", "AWS", "Python"]},
-    {"id": "dev-004", "name": "Rohan Desai", "slack_user_id": "U0ARTPL5MPH", "email": "rohan.desai@company.com", "jira_account_id": "jira-rohan-004", "team": "Platform", "skills": ["DevOps", "Kubernetes", "Go"]},
-    {"id": "dev-005", "name": "Ananya Iyer", "slack_user_id": "U0ARTPL5MPH", "email": "ananya.iyer@company.com", "jira_account_id": "jira-ananya-005", "team": "Frontend", "skills": ["TypeScript", "React", "GraphQL"]},
-    {"id": "dev-006", "name": "Vikram Joshi", "slack_user_id": "U0ARTPL5MPH", "email": "vikram.joshi@company.com", "jira_account_id": "jira-vikram-006", "team": "Frontend", "skills": ["TypeScript", "Vue", "CSS"]},
-    {"id": "dev-007", "name": "Neha Kulkarni", "slack_user_id": "U0ARTPL5MPH", "email": "neha.kulkarni@company.com", "jira_account_id": "jira-neha-007", "team": "Backend", "skills": ["Python", "Java", "Kafka", "DevOps"]},
-    {"id": "dev-008", "name": "Aditya Patel", "slack_user_id": "U0ARTPL5MPH", "email": "aditya.patel@company.com", "jira_account_id": "jira-aditya-008", "team": "Platform", "skills": ["DevOps", "AWS", "Python", "Terraform"]},
-]
-
-SERVICES = [
-    {"id": "svc-payment", "name": "PaymentService", "repo_url": "https://github.com/company/payment-service", "jira_component": "Payments", "owner_team": "Backend"},
-    {"id": "svc-auth", "name": "AuthService", "repo_url": "https://github.com/company/auth-service", "jira_component": "Authentication", "owner_team": "Backend"},
-    {"id": "svc-notification", "name": "NotificationService", "repo_url": "https://github.com/company/notification-service", "jira_component": "Notifications", "owner_team": "Platform"},
-    {"id": "svc-gateway", "name": "APIGateway", "repo_url": "https://github.com/company/api-gateway", "jira_component": "Gateway", "owner_team": "Platform"},
-    {"id": "svc-user", "name": "UserService", "repo_url": "https://github.com/company/user-service", "jira_component": "Users", "owner_team": "Frontend"},
-]
-
-# On-call: 1 developer per service (current rotation)
-ON_CALL_ASSIGNMENTS = [
-    {"developer_id": "dev-001", "service_name": "PaymentService"},
-    {"developer_id": "dev-002", "service_name": "AuthService"},
-    {"developer_id": "dev-003", "service_name": "NotificationService"},
-    {"developer_id": "dev-004", "service_name": "APIGateway"},
-    {"developer_id": "dev-005", "service_name": "UserService"},
-]
-
-SERVICE_DEPENDENCIES = [
-    {"from": "APIGateway", "to": "AuthService"},
-    {"from": "APIGateway", "to": "PaymentService"},
-    {"from": "APIGateway", "to": "UserService"},
-    {"from": "PaymentService", "to": "AuthService"},
-    {"from": "NotificationService", "to": "UserService"},
-]
-
-
 def seed(uri: str, username: str, password: str) -> None:
     """Populate the Neo4j database with seed data."""
     from neo4j import GraphDatabase
 
-    now = datetime.now(timezone.utc)
-    on_call_start = (now - timedelta(days=3)).strftime("%Y-%m-%d")
-    on_call_end = (now + timedelta(days=4)).strftime("%Y-%m-%d")
+    on_call_start, on_call_end = on_call_window()
 
     driver = GraphDatabase.driver(uri, auth=(username, password))
 

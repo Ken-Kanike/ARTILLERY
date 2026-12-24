@@ -1,82 +1,45 @@
 """
 Artilery API — Chat Router.
 
-POST /chat           — Ask the chatbot a question
-GET  /chat/history   — Get chat history for a session
-DELETE /chat/history — Clear chat history
+POST /chat — Ask the chatbot a question about the current session
+GET  /chat — Earlier turns of the conversation
 """
 
 from __future__ import annotations
 
-import logging
-from typing import Any, Optional
+import asyncio
+from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
 from agents.chatbot.agent import ask
-from shared.dynamo_utils import DynamoClient
-
-logger = logging.getLogger("artilery.api.chat")
+from api.deps import limit, require_session
+from shared import context, pg
+from shared.config import get_settings
 
 router = APIRouter(prefix="/chat")
 
 
 class ChatRequest(BaseModel):
-    """Request body for the chat endpoint."""
-    query: str = Field(..., description="The user's question", min_length=1, max_length=2000)
-    session_id: str = Field(default="default", description="Session ID for conversation history")
-    history: Optional[list[dict[str, Any]]] = Field(default=None, description="Previous chat turns")
+    query: str = Field(min_length=1, max_length=500)
 
 
 class ChatResponse(BaseModel):
-    """Response body for the chat endpoint."""
     answer: str
     sources: list[str] = []
-    intent: str = ""
-    session_id: str = ""
-
-
-class HistoryResponse(BaseModel):
-    """Response body for the chat history endpoint."""
-    session_id: str
-    turns: list[dict[str, Any]] = []
 
 
 @router.post("", response_model=ChatResponse)
-async def chat(request: ChatRequest) -> ChatResponse:
-    """Ask the Artilery chatbot a question.
-
-    Uses RAG over Neo4j knowledge graph, S3 event logs, and DynamoDB state
-    to generate context-aware answers via AWS Bedrock.
-    """
-    logger.info("CHAT | query=%s | session=%s", request.query[:80], request.session_id)
-
-    result = await ask(
-        query=request.query,
-        session_id=request.session_id,
-        history=request.history,
-    )
-
-    return ChatResponse(
-        answer=result["answer"],
-        sources=result.get("sources", []),
-        intent=result.get("intent", ""),
-        session_id=result.get("session_id", request.session_id),
-    )
+def chat(body: ChatRequest, request: Request, session: str = Depends(require_session)) -> ChatResponse:
+    limit(request, "chat", get_settings().CHATS_PER_HOUR)
+    with context.event_context({"session_id": session, "payload": {}}):
+        history = pg.PgState().get_chat_history(session, limit=6)
+        result = asyncio.run(ask(query=body.query, session_id=session, history=history))
+    return ChatResponse(answer=result["answer"], sources=result["sources"])
 
 
-@router.get("/history", response_model=HistoryResponse)
-async def get_history(session_id: str = "default", limit: int = 20) -> HistoryResponse:
-    """Retrieve chat history for a session."""
-    dynamo = DynamoClient()
-    turns = dynamo.get_chat_history(session_id, limit=limit)
-    return HistoryResponse(session_id=session_id, turns=turns)
-
-
-@router.delete("/history")
-async def clear_history(session_id: str = "default") -> dict[str, str]:
-    """Clear chat history for a session."""
-    dynamo = DynamoClient()
-    dynamo.delete_chat_history(session_id)
-    return {"status": "cleared", "session_id": session_id}
+@router.get("")
+def history(session: str = Depends(require_session)) -> dict[str, list[dict[str, Any]]]:
+    with context.event_context({"session_id": session, "payload": {}}):
+        return {"turns": pg.PgState().get_chat_history(session, limit=50)}

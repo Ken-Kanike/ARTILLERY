@@ -11,8 +11,9 @@ import logging
 import os
 from typing import Any, Optional
 
+from shared.backends import get_graph
 from shared.config import get_settings
-from shared.neo4j_utils import Neo4jClient
+from shared.integrations import jira_client, notion_client, slack_client
 
 logger = logging.getLogger("artilery.review.tools")
 
@@ -33,7 +34,7 @@ async def assign_reviewer(
 
     file_extensions = list({os.path.splitext(f)[1] for f in files_changed if os.path.splitext(f)[1]})
 
-    client = Neo4jClient()
+    client = get_graph()
     reviewer = client.get_reviewer_for_service(
         service_name=service_name,
         exclude_developer_id=pr_author_slack_id,
@@ -87,8 +88,7 @@ async def notify_reviewer_slack(
         )
 
     try:
-        from slack_sdk import WebClient
-        client = WebClient(token=settings.SLACK_BOT_TOKEN)
+        client = slack_client()
 
         # Open a DM channel with the user first
         dm = client.conversations_open(users=[reviewer_slack_id])
@@ -121,8 +121,7 @@ async def update_jira_pr_status(
     logger.info("REVIEW | Updating Jira | key=%s | status=%s", jira_ticket_key, status)
 
     try:
-        from atlassian import Jira
-        jira = Jira(url=settings.JIRA_URL, username=settings.JIRA_USERNAME, password=settings.JIRA_API_TOKEN)
+        jira = jira_client()
 
         comment = f"PR status updated to *{status}* by {reviewer_name}\nPR: {pr_url}\n_Updated by Artilery_"
         jira.issue_add_comment(jira_ticket_key, comment)
@@ -153,13 +152,12 @@ async def ensure_jira_ticket(
     Returns the Jira ticket key (existing or newly created).
     """
     settings = get_settings()
-    if not settings.JIRA_URL or not settings.JIRA_API_TOKEN:
+    if not settings.SANDBOX and (not settings.JIRA_URL or not settings.JIRA_API_TOKEN):
         logger.warning("REVIEW | Jira not configured — skipping")
         return jira_ticket_key
 
     try:
-        from atlassian import Jira
-        jira = Jira(url=settings.JIRA_URL, username=settings.JIRA_USERNAME, password=settings.JIRA_API_TOKEN)
+        jira = jira_client()
 
         # Check if ticket exists
         if jira_ticket_key:
@@ -211,13 +209,12 @@ async def create_notion_tracking_page(
 ) -> Optional[str]:
     """Create a Notion page to track the PR lifecycle. Returns the page ID."""
     settings = get_settings()
-    if not settings.NOTION_TOKEN or not settings.NOTION_DATABASE_ID:
+    if not settings.SANDBOX and (not settings.NOTION_TOKEN or not settings.NOTION_DATABASE_ID):
         logger.warning("REVIEW | Notion not configured — skipping")
         return None
 
     try:
-        from notion_client import Client as NotionClient
-        notion = NotionClient(auth=settings.NOTION_TOKEN)
+        notion = notion_client()
 
         properties: dict[str, Any] = {
             "Name": {"title": [{"text": {"content": pr_title}}]},
@@ -268,8 +265,7 @@ async def update_notion_pr_status(
 
     settings = get_settings()
     try:
-        from notion_client import Client as NotionClient
-        notion = NotionClient(auth=settings.NOTION_TOKEN)
+        notion = notion_client()
         notion.pages.update(
             page_id=notion_page_id,
             properties={"Status": {"select": {"name": status}}},
@@ -308,8 +304,7 @@ async def notify_developer_changes_requested(
     blocks.append({"type": "actions", "elements": buttons})
 
     try:
-        from slack_sdk import WebClient
-        client = WebClient(token=settings.SLACK_BOT_TOKEN)
+        client = slack_client()
         dm = client.conversations_open(users=[author_slack_id])
         dm_channel = dm["channel"]["id"]
         client.chat_postMessage(channel=dm_channel, text=f"Changes requested by {reviewer_name}", blocks=blocks)

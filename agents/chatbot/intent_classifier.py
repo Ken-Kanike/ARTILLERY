@@ -29,14 +29,16 @@ DATA_SOURCE_MAP: dict[str, str] = {
     "on_call": "neo4j",
     "team_info": "neo4j",
     "recent_issues": "vector_search",
+    "dependencies": "neo4j",
     "general": "vector_search",
 }
 
 KEYWORD_MAP: dict[str, list[str]] = {
     "service_owner": ["who owns", "owner of", "who is responsible"],
-    "pr_status": ["pr #", "pull request", "pr status"],
+    "dependencies": ["depend", "relies on"],
+    "pr_status": ["pr #", "pr status", "pull request"],
     "deployment_history": ["deploy", "rollback", "failure", "why did"],
-    "on_call": ["on-call", "on call", "who is on call"],
+    "on_call": ["on-call", "on call"],
     "team_info": ["team", "members", "who is on team"],
     "recent_issues": ["recent bugs", "recent issues", "issues for"],
 }
@@ -82,7 +84,7 @@ def _classify_by_keywords(question: str) -> dict[str, Any]:
 CLASSIFICATION_PROMPT = (
     "You are an intent classifier for Artilery, a DevOps CI/CD assistant.\n"
     "Classify the question into: service_owner, pr_status, deployment_history, "
-    "on_call, team_info, recent_issues, or general.\n"
+    "on_call, team_info, recent_issues, dependencies, or general.\n"
     "Extract entities: service_name, pr_number, team_name, days, deployment_id.\n"
     "Respond ONLY with JSON: {\"intent\": \"...\", \"entities\": {...}, \"data_source\": \"neo4j|dynamo|vector_search\"}\n\n"
     "Question: "
@@ -91,6 +93,8 @@ CLASSIFICATION_PROMPT = (
 
 async def classify_intent(question: str) -> dict[str, Any]:
     """Classify user question intent. Uses Bedrock with keyword fallback."""
+    if get_settings().SANDBOX:  # keywords are enough here and save the AI budget for answers
+        return _classify_by_keywords(question)
     cached = _get_from_cache(question)
     if cached:
         return cached
@@ -107,14 +111,14 @@ async def classify_intent(question: str) -> dict[str, Any]:
 
 
 async def _classify_with_bedrock(question: str) -> dict[str, Any]:
-    from shared.llm import invoke_llm
+    from shared.llm import invoke_llm, parse_json_response
     response = await invoke_llm(
         prompt=CLASSIFICATION_PROMPT + question,
         system="You are an intent classifier. Respond ONLY with valid JSON.",
         max_tokens=256,
         temperature=0.1,
     )
-    parsed = json.loads(response)
+    parsed = parse_json_response(response)
     intent = parsed.get("intent", "general")
     if intent not in DATA_SOURCE_MAP:
         intent = "general"

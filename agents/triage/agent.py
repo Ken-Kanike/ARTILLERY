@@ -20,8 +20,9 @@ from typing import Any, Optional, TypedDict
 from langgraph.graph import END, StateGraph
 
 from agents.triage import tools
+from shared.backends import get_graph, get_state
 from shared.config import get_settings
-from shared.neo4j_utils import Neo4jClient
+from shared.trace import traced
 
 logger = logging.getLogger("artilery.triage.agent")
 LOG_FORMAT = "%(asctime)s | %(name)s | %(levelname)s | %(message)s"
@@ -42,6 +43,7 @@ class TriageState(TypedDict):
     slack_sent: bool
     kafka_published: bool
     error: Optional[str]
+    last_error: Optional[str]
     retry_count: int
 
 
@@ -51,7 +53,7 @@ async def query_owner_node(state: TriageState) -> TriageState:
     """Query Neo4j for the on-call owner of the service."""
     logger.info("TRIAGE | Entering node: query_owner_node | bug_id=%s", state["bug_id"])
     try:
-        client = Neo4jClient()
+        client = get_graph()
         owner = client.get_service_owner(state["service_name"])
         client.close()
 
@@ -78,6 +80,9 @@ async def query_owner_node(state: TriageState) -> TriageState:
 async def create_jira_node(state: TriageState) -> TriageState:
     """Create a Jira ticket for the bug."""
     logger.info("TRIAGE | Entering node: create_jira_node | bug_id=%s", state["bug_id"])
+    if state["jira_ticket"].get("ticket_key"):
+        logger.info("TRIAGE | Jira ticket already created, skipping | bug_id=%s", state["bug_id"])
+        return {**state, "error": None}
     try:
         result = await tools.create_jira_ticket(
             summary=f"[{state['severity']}] {state['service_name']} — {state['bug_id']}",
@@ -96,6 +101,9 @@ async def create_jira_node(state: TriageState) -> TriageState:
 async def create_notion_node(state: TriageState) -> TriageState:
     """Create a Notion page mirroring the Jira ticket."""
     logger.info("TRIAGE | Entering node: create_notion_node | bug_id=%s", state["bug_id"])
+    if state["notion_page"].get("page_id"):
+        logger.info("TRIAGE | Notion page already created, skipping | bug_id=%s", state["bug_id"])
+        return {**state, "error": None}
     try:
         result = await tools.create_notion_page(
             title=f"[{state['bug_id']}] {state['service_name']} — {state['severity']}",
@@ -169,7 +177,7 @@ async def error_handler_node(state: TriageState) -> TriageState:
             message=f"🚨 Artilery Triage Agent FAILED after 3 retries\nBug: {state['bug_id']}\nService: {state['service_name']}\nError: {state['error']}",
         )
 
-    return {**state, "retry_count": new_retry, "error": None}
+    return {**state, "retry_count": new_retry, "last_error": state["error"], "error": None}
 
 
 # ── Routing ──────────────────────────────────────────────────────────────────
@@ -195,12 +203,22 @@ def compile() -> Any:
     graph = StateGraph(TriageState)
 
     # Add nodes
-    graph.add_node("query_owner", query_owner_node)
-    graph.add_node("create_jira", create_jira_node)
-    graph.add_node("create_notion", create_notion_node)
-    graph.add_node("notify_slack", notify_slack_node)
-    graph.add_node("publish_event", publish_event_node)
-    graph.add_node("error_handler", error_handler_node)
+    def add(name: str, node: Any, describe: Any) -> None:
+        graph.add_node(name, traced("triage", name, node, describe))
+
+    add("query_owner", query_owner_node, lambda s: (
+        f"{s['service_name']} belongs to {s['owner'].get('team_name')}. "
+        f"{s['owner'].get('developer_name')} is on call."))
+    add("create_jira", create_jira_node, lambda s: (
+        f"Opened ticket {s['jira_ticket'].get('ticket_key')} for {s['bug_id']} on {s['service_name']}."))
+    add("create_notion", create_notion_node, lambda s: (
+        f"Copied {s['jira_ticket'].get('ticket_key')} to Notion."))
+    add("notify_slack", notify_slack_node, lambda s: (
+        f"Messaged {s['owner'].get('developer_name')} on Slack." if s["slack_sent"] else "Slack message was not sent."))
+    add("publish_event", publish_event_node, lambda s: "Published ticket.created.")
+    add("error_handler", error_handler_node, lambda s: (
+        f"Retrying ({s['retry_count']} of 3), keeping what already worked." if s["retry_count"] < 3
+        else "Gave up after 3 tries and alerted the ops channel."))
 
     # Set entry point
     graph.set_entry_point("query_owner")
@@ -218,12 +236,13 @@ def compile() -> Any:
     return graph.compile()
 
 
-async def run_triage(event: dict[str, Any]) -> TriageState:
+async def run_triage(event: dict[str, Any], resume: Optional[dict[str, Any]] = None) -> TriageState:
     """Run the Triage Agent on a raw Kafka event.
 
     Args:
         event: Parsed Kafka event envelope with payload containing
                bug_id, service, severity, description.
+        resume: What an earlier run of the same bug already created.
     """
     payload = event.get("payload", event)
 
@@ -233,11 +252,12 @@ async def run_triage(event: dict[str, Any]) -> TriageState:
         "severity": payload.get("severity", "Medium"),
         "description": payload.get("description", "No description provided"),
         "owner": {},
-        "jira_ticket": {},
-        "notion_page": {},
+        "jira_ticket": (resume or {}).get("jira_ticket", {}),
+        "notion_page": (resume or {}).get("notion_page", {}),
         "slack_sent": False,
         "kafka_published": False,
         "error": None,
+        "last_error": None,
         "retry_count": 0,
     }
 
@@ -257,6 +277,21 @@ async def run_triage(event: dict[str, Any]) -> TriageState:
     return final_state
 
 
+def handle_event(event: dict[str, Any]) -> None:
+    """Run triage for one event, picking up where an earlier run of the bug stopped."""
+    from shared.kafka_utils import PermanentFailure
+
+    state = get_state()
+    checkpoint_id = f"triage#{event['payload'].get('bug_id')}"
+    saved = state.get_agent_checkpoint(checkpoint_id)
+    result = asyncio.run(run_triage(event, resume=saved["data"] if saved else None))
+    state.save_agent_checkpoint(checkpoint_id, {
+        "jira_ticket": result["jira_ticket"], "notion_page": result["notion_page"],
+    })
+    if not result["kafka_published"]:
+        raise PermanentFailure(result["last_error"] or "Triage failed")
+
+
 # ── Entrypoint ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
@@ -264,10 +299,5 @@ if __name__ == "__main__":
 
     logger.info("Starting Triage Agent consumer on 'bug.ingested'...")
 
-    def handler(event: dict[str, Any]) -> None:
-        result = asyncio.run(run_triage(event))
-        logger.info("TRIAGE | Handler complete | bug_id=%s | published=%s",
-                     result["bug_id"], result["kafka_published"])
-
     consumer = KaosConsumer(topic="bug.ingested", group_id="artilery-triage-agent")
-    consumer.consume(handler)
+    consumer.consume(handle_event)

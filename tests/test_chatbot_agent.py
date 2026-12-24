@@ -17,7 +17,7 @@ class TestIntentClassification:
         assert classify_intent("Who owns the PaymentService?") == "service_owner"
 
     def test_service_query(self) -> None:
-        assert classify_intent("What are the service dependencies?") == "general"
+        assert classify_intent("What are the service dependencies?") == "dependencies"
 
     def test_deployment_query(self) -> None:
         assert classify_intent("What deployments failed today?") == "deployment_history"
@@ -43,7 +43,7 @@ class TestChatbotIntegration:
     @patch("agents.chatbot.retrievers.retrieve_from_dynamo", new_callable=AsyncMock)
     @patch("agents.chatbot.retrievers.retrieve_from_vector_store", new_callable=AsyncMock)
     @patch("agents.chatbot.tools.generate_answer", new_callable=AsyncMock)
-    @patch("agents.chatbot.agent.DynamoClient")
+    @patch("agents.chatbot.agent.get_state")
     def test_ask_returns_answer(self, mock_dynamo_cls, mock_gen, mock_vector, mock_dynamo_ret, mock_neo4j) -> None:
         mock_neo4j.return_value = "Alice Chen is on the Backend team."
         mock_dynamo_ret.return_value = ""

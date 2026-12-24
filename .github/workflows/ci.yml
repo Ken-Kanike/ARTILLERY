@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend, with real Postgres, Kafka and Neo4j
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_PASSWORD: test }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 20
+      kafka:
+        image: apache/kafka:3.9.0
+        ports: ["9092:9092"]
+      neo4j:
+        image: neo4j:5.26-community
+        env: { NEO4J_AUTH: neo4j/test-password }
+        ports: ["7687:7687", "7474:7474"]
+        options: --health-cmd "wget -q --spider http://localhost:7474 || exit 1" --health-interval 5s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
+      TEST_KAFKA: localhost:9092
+      TEST_NEO4J_URI: bolt://localhost:7687
+      TEST_NEO4J_PASSWORD: test-password
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip }
+      - name: Add the demo organization to Neo4j
+        run: |
+          pip install -r requirements-app.txt pytest==9.0.3
+          python -m scripts.seed_neo4j
+        env:
+          NEO4J_URI: bolt://localhost:7687
+          NEO4J_USERNAME: neo4j
+          NEO4J_PASSWORD: test-password
+      - name: End-to-end tests with only the hosted app's packages
+        run: python -m pytest tests/test_sandbox.py -v
+      - name: All other tests
+        run: |
+          pip install -r requirements.txt
+          python -m pytest tests --ignore tests/test_sandbox.py -v
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm audit --omit=dev --audit-level=high
+
+  full-stack:
+    name: Full Docker stack
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose -f compose.full.yml up --build --detach --wait --wait-timeout 300
+      - name: Break a deploy and wait for the diagnosis
+        run: |
+          api=http://localhost:8001
+          curl --retry 30 --retry-all-errors --retry-delay 2 -fsS $api/health
+          session=$(curl -fsS -X POST $api/sandbox/session | jq -r .session_id)
+          send() { curl -fsS -X POST "$api$1" -H "X-Session-Id: $session" -H 'Content-Type: application/json' -d "$2"; echo; }
+          state() { curl -fsS $api/sandbox/state -H "X-Session-Id: $session"; }
+          await() { for _ in $(seq 60); do if state | jq -e "$1" > /dev/null; then return 0; fi; sleep 1; done; state | jq '.events, .steps'; return 1; }
+          send /sandbox/prs '{"service":"PaymentService","title":"Break it","outcome":"out_of_memory"}'
+          await '.artifacts.pr[0].status == "in_review"'
+          send /sandbox/prs/101/review '{"decision":"approve"}'
+          await '.artifacts.deploy[0].status == "rolled back"'
+          curl -fsS http://localhost:3000 | grep -q 'Break a deploy'
+      - if: failure()
+        run: docker compose -f compose.full.yml logs --tail 80

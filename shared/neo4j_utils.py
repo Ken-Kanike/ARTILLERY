@@ -16,6 +16,13 @@ from shared.config import get_settings
 
 logger = logging.getLogger("artilery.neo4j")
 
+EXT_TO_SKILL: dict[str, str] = {
+    ".py": "Python", ".java": "Java", ".go": "Go",
+    ".ts": "TypeScript", ".tsx": "TypeScript", ".js": "TypeScript",
+    ".tf": "DevOps", ".yml": "DevOps", ".yaml": "DevOps",
+    ".Dockerfile": "DevOps", ".css": "CSS", ".graphql": "GraphQL",
+}
+
 
 class Neo4jClient:
     """Neo4j AuraDB client with connection pooling and query execution."""
@@ -127,24 +134,17 @@ class Neo4jClient:
         self._ensure_connected()
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        # Map file extensions to skill names
-        ext_to_skill: dict[str, str] = {
-            ".py": "Python", ".java": "Java", ".go": "Go",
-            ".ts": "TypeScript", ".tsx": "TypeScript", ".js": "TypeScript",
-            ".tf": "DevOps", ".yml": "DevOps", ".yaml": "DevOps",
-            ".Dockerfile": "DevOps", ".css": "CSS", ".graphql": "GraphQL",
-        }
         required_skills: list[str] = []
         if file_extensions:
             for ext in file_extensions:
-                skill = ext_to_skill.get(ext)
+                skill = EXT_TO_SKILL.get(ext)
                 if skill and skill not in required_skills:
                     required_skills.append(skill)
 
         query = """
         MATCH (t:Team)-[:OWNS]->(s:Service {name: $service_name})
         MATCH (d:Developer)-[:MEMBER_OF]->(t)
-        WHERE d.id <> $exclude_id
+        WHERE d.id <> $exclude_id AND d.slack_user_id <> $exclude_id
         OPTIONAL MATCH (d)-[:HAS_SKILL]->(sk:Skill)
         WHERE sk.name IN $required_skills
         OPTIONAL MATCH (d)-[oc:ON_CALL]->(any_svc:Service)
@@ -192,6 +192,48 @@ class Neo4jClient:
             {"svc": service_name, "today": today},
         )
         return results[0] if results else {}
+
+    def list_services(self) -> list[dict[str, Any]]:
+        """All services with dependencies, on-call developers and owning teams."""
+        return self.execute_query(
+            """
+            MATCH (s:Service)
+            OPTIONAL MATCH (s)-[:DEPENDS_ON]->(dep:Service)
+            OPTIONAL MATCH (d:Developer)-[:ON_CALL]->(s)
+            OPTIONAL MATCH (t:Team)-[:OWNS]->(s)
+            RETURN s.name AS name, collect(DISTINCT dep.name) AS dependencies,
+                   collect(DISTINCT d.name) AS oncall, collect(DISTINCT t.name) AS teams
+            ORDER BY name
+            """
+        )
+
+    def list_teams(self) -> list[dict[str, Any]]:
+        """All teams with their members, skills and services."""
+        return self.execute_query(
+            """
+            MATCH (t:Team)
+            OPTIONAL MATCH (t)-[:OWNS]->(s:Service)
+            WITH t, collect(DISTINCT s.name) AS services
+            OPTIONAL MATCH (d:Developer)-[:MEMBER_OF]->(t)
+            OPTIONAL MATCH (d)-[:HAS_SKILL]->(sk:Skill)
+            WITH t, services, d, collect(DISTINCT sk.name) AS skills ORDER BY d.name
+            RETURN t.name AS name, services,
+                   [m IN collect({name: d.name, email: d.email, skills: skills}) WHERE m.name IS NOT NULL] AS members
+            ORDER BY name
+            """
+        )
+
+    def list_on_call(self) -> list[dict[str, Any]]:
+        """Every on-call assignment."""
+        return self.execute_query(
+            """
+            MATCH (d:Developer)-[oc:ON_CALL]->(s:Service)
+            OPTIONAL MATCH (d)-[:MEMBER_OF]->(t:Team)
+            RETURN d.name AS developer, d.email AS email, s.name AS service, t.name AS team,
+                   oc.start_date AS start_date, oc.end_date AS end_date
+            ORDER BY service
+            """
+        )
 
     def health_check(self) -> bool:
         """Verify Neo4j connectivity."""

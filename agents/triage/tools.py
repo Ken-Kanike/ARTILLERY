@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from shared.config import get_settings
+from shared.integrations import jira_client, notion_client, slack_client
 
 logger = logging.getLogger("artilery.triage.tools")
 
@@ -35,12 +36,7 @@ async def create_jira_ticket(
     logger.info("TRIAGE | Creating Jira ticket | bug_id=%s | service=%s", bug_id, service_name)
 
     try:
-        from atlassian import Jira
-        jira = Jira(
-            url=settings.JIRA_URL,
-            username=settings.JIRA_USERNAME,
-            password=settings.JIRA_API_TOKEN,
-        )
+        jira = jira_client()
 
         full_description = (
             f"*Bug ID:* {bug_id}\n"
@@ -93,8 +89,7 @@ async def create_notion_page(
     logger.info("TRIAGE | Creating Notion page | jira_key=%s", jira_ticket_key)
 
     try:
-        from notion_client import Client as NotionClient
-        notion = NotionClient(auth=settings.NOTION_TOKEN)
+        notion = notion_client()
 
         page = notion.pages.create(
             parent={"database_id": settings.NOTION_DATABASE_ID},
@@ -175,9 +170,7 @@ async def send_slack_dm(
     logger.info("TRIAGE | Sending Slack DM | user=%s", slack_user_id)
 
     try:
-        from slack_sdk import WebClient
-        from slack_sdk.errors import SlackApiError
-        client = WebClient(token=settings.SLACK_BOT_TOKEN)
+        client = slack_client()
 
         kwargs: dict[str, Any] = {"channel": slack_user_id, "text": message}
         if blocks:
@@ -187,13 +180,6 @@ async def send_slack_dm(
         logger.info("TRIAGE | Slack DM sent | user=%s | ts=%s", slack_user_id, response.get("ts"))
         return True
 
-    except SlackApiError as exc:
-        error_code = exc.response.get("error", "unknown")
-        if error_code == "user_not_found":
-            logger.warning("TRIAGE | Slack user not found | user=%s", slack_user_id)
-        else:
-            logger.error("TRIAGE | Slack API error | user=%s | error=%s", slack_user_id, error_code)
-        return False
     except Exception as exc:
         logger.error("TRIAGE | Slack DM failed | user=%s | error=%s", slack_user_id, exc)
         return False
@@ -203,8 +189,7 @@ async def send_slack_channel_alert(channel_id: str, message: str) -> bool:
     """Send an alert to a Slack channel (used for error escalation)."""
     settings = get_settings()
     try:
-        from slack_sdk import WebClient
-        client = WebClient(token=settings.SLACK_BOT_TOKEN)
+        client = slack_client()
         client.chat_postMessage(channel=channel_id, text=message)
         return True
     except Exception as exc:

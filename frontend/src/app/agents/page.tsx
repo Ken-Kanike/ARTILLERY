@@ -1,199 +1,90 @@
 "use client";
 
-import {
-  ArrowRight,
-  Bot,
-  CheckCircle2,
-  Clock,
-  Code2,
-  GitPullRequest,
-  MessageSquare,
-  RefreshCw,
-  Search,
-  Server,
-  Shield,
-  Ticket,
-  Zap,
-} from "lucide-react";
+import type { Stats } from "@/lib/api";
+import { useFetched } from "@/lib/use-fetched";
 
-const agents = [
+const AGENTS = [
   {
-    name: "Triage Agent",
-    description: "Autonomous bug triage — ingests bug reports, queries the knowledge graph for service owners, creates Jira tickets, mirrors to Notion, and sends Slack notifications.",
-    status: "running",
-    icon: Shield,
-    color: "#1e40af",
-    bg: "#eff6ff",
-    kafkaIn: ["bug.ingested"],
-    kafkaOut: ["ticket.created"],
-    tools: ["Jira API", "Notion API", "Slack SDK", "Neo4j"],
-    stats: { processed: 156, failed: 3, avgLatency: "1.4s", uptime: "99.98%" },
-    stateNodes: ["classify_severity", "lookup_owner", "create_jira", "create_notion", "send_slack"],
+    id: "triage",
+    name: "Triage",
+    listens: "bug.ingested",
+    does: "Finds who is on call, opens a ticket, copies it to Notion and messages the owner. If one service is down it retries, and it never opens a second ticket for the same bug.",
   },
   {
-    name: "Review Agent",
-    description: "Automated PR review lifecycle — assigns reviewers based on skill-matching from the knowledge graph, tracks review state, and coordinates approval flow.",
-    status: "running",
-    icon: Code2,
-    color: "#7c3aed",
-    bg: "#f5f3ff",
-    kafkaIn: ["pr.opened", "pr.reviewed", "pr.approved"],
-    kafkaOut: ["pr.review.requested"],
-    tools: ["GitHub API", "Neo4j", "Slack SDK", "DynamoDB"],
-    stats: { processed: 89, failed: 1, avgLatency: "2.1s", uptime: "99.99%" },
-    stateNodes: ["validate_pr", "match_reviewer", "assign_reviewer", "notify_reviewer", "track_state"],
+    id: "review",
+    name: "Review",
+    listens: "pr.opened, pr.reviewed, pr.approved",
+    does: "Picks a reviewer by matching skills to the changed files and skipping people who are busy on call. After approval it asks for a deploy, once per commit.",
   },
   {
-    name: "Ops Agent",
-    description: "Deployment monitoring and auto-resolution — triggers deployments, diagnoses failures with AI, performs auto-rollback, and resolves tickets on success.",
-    status: "running",
-    icon: Server,
-    color: "#0891b2",
-    bg: "#ecfeff",
-    kafkaIn: ["deploy.triggered", "deploy.failed", "deploy.succeeded"],
-    kafkaOut: ["ticket.resolved"],
-    tools: ["CodeDeploy", "CloudWatch", "Gemini 2.5 Flash", "Slack SDK"],
-    stats: { processed: 67, failed: 2, avgLatency: "3.8s", uptime: "99.95%" },
-    stateNodes: ["check_deployment", "diagnose_failure", "rollback", "resolve_ticket", "notify_team"],
-  },
-  {
-    name: "Chatbot Agent",
-    description: "RAG-powered Q&A — classifies user intent, retrieves context from Neo4j, DynamoDB, and ChromaDB, then synthesizes answers with Gemini 2.5 Flash.",
-    status: "running",
-    icon: MessageSquare,
-    color: "#16a34a",
-    bg: "#f0fdf4",
-    kafkaIn: [],
-    kafkaOut: [],
-    tools: ["Gemini 2.5 Flash", "Neo4j", "ChromaDB", "DynamoDB"],
-    stats: { processed: 234, failed: 0, avgLatency: "0.9s", uptime: "100%" },
-    stateNodes: ["classify_intent", "route_retrieval", "retrieve_context", "generate_answer"],
+    id: "ops",
+    name: "Ops",
+    listens: "deploy.triggered, deploy.failed, deploy.succeeded",
+    does: "Reads the log of a failed deploy and works out the cause. At 80% confidence or more it rolls back on its own. After three failures in a row it escalates.",
   },
 ];
 
-export default function AgentsPage() {
+export default function HowItWorks() {
+  const { data: stats, failed } = useFetched<Stats>("/stats");
+  const bus = stats?.event_bus === "kafka" ? "Kafka" : "a Postgres queue";
   return (
-    <div className="p-8 max-w-[1400px] mx-auto">
-      <div className="mb-8">
-        <h1 className="text-2xl font-semibold text-[#0f172a] tracking-tight">AI Agents</h1>
-        <p className="text-sm text-[#64748b] mt-1">
-          Four autonomous LangGraph state machines processing events in real-time
+    <>
+      <div className="intro">
+        <h1>How it works</h1>
+        <p>
+          Nothing calls an agent directly. Each one waits for events, does its job and publishes what happened, and that
+          sets off the next one.
         </p>
       </div>
-
-      <div className="space-y-5">
-        {agents.map((agent) => (
-          <div key={agent.name} className="border border-[#e2e8f0] rounded-xl bg-white overflow-hidden">
-            {/* Agent Header */}
-            <div className="p-6 border-b border-[#f1f5f9]">
-              <div className="flex items-start justify-between">
-                <div className="flex items-center gap-4">
-                  <div className="w-11 h-11 rounded-xl flex items-center justify-center" style={{ backgroundColor: agent.bg }}>
-                    <agent.icon className="w-5 h-5" style={{ color: agent.color }} />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2.5">
-                      <h2 className="text-[16px] font-semibold text-[#0f172a]">{agent.name}</h2>
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#16a34a] bg-[#f0fdf4] border border-[#bbf7d0] px-2 py-0.5 rounded-full">
-                        <span className="w-1.5 h-1.5 rounded-full bg-[#16a34a]" />
-                        Running
-                      </span>
-                    </div>
-                    <p className="text-[13px] text-[#64748b] mt-1 max-w-2xl">{agent.description}</p>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Agent Body */}
-            <div className="grid grid-cols-4 divide-x divide-[#f1f5f9]">
-              {/* Stats */}
-              <div className="p-5">
-                <p className="text-[11px] font-semibold text-[#94a3b8] uppercase tracking-wider mb-3">Metrics</p>
-                <div className="space-y-2.5">
-                  <div className="flex justify-between">
-                    <span className="text-[12px] text-[#64748b]">Processed</span>
-                    <span className="text-[13px] font-semibold text-[#0f172a]">{agent.stats.processed}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-[12px] text-[#64748b]">Failed</span>
-                    <span className={`text-[13px] font-semibold ${agent.stats.failed > 0 ? "text-[#dc2626]" : "text-[#16a34a]"}`}>
-                      {agent.stats.failed}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-[12px] text-[#64748b]">Avg Latency</span>
-                    <span className="text-[13px] font-semibold text-[#0f172a]">{agent.stats.avgLatency}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-[12px] text-[#64748b]">Uptime</span>
-                    <span className="text-[13px] font-semibold text-[#16a34a]">{agent.stats.uptime}</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Kafka Topics */}
-              <div className="p-5">
-                <p className="text-[11px] font-semibold text-[#94a3b8] uppercase tracking-wider mb-3">Kafka Topics</p>
-                {agent.kafkaIn.length > 0 && (
-                  <div className="mb-3">
-                    <p className="text-[11px] text-[#94a3b8] mb-1.5">Consumes</p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {agent.kafkaIn.map((t) => (
-                        <span key={t} className="text-[11px] font-mono bg-[#f8fafc] border border-[#e2e8f0] px-2 py-0.5 rounded text-[#475569]">
-                          {t}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {agent.kafkaOut.length > 0 && (
-                  <div>
-                    <p className="text-[11px] text-[#94a3b8] mb-1.5">Produces</p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {agent.kafkaOut.map((t) => (
-                        <span key={t} className="text-[11px] font-mono bg-[#f8fafc] border border-[#e2e8f0] px-2 py-0.5 rounded text-[#475569]">
-                          {t}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {agent.kafkaIn.length === 0 && agent.kafkaOut.length === 0 && (
-                  <p className="text-[12px] text-[#94a3b8] italic">API-only (no Kafka)</p>
-                )}
-              </div>
-
-              {/* Tools */}
-              <div className="p-5">
-                <p className="text-[11px] font-semibold text-[#94a3b8] uppercase tracking-wider mb-3">Integrations</p>
-                <div className="flex flex-wrap gap-1.5">
-                  {agent.tools.map((tool) => (
-                    <span key={tool} className="text-[11px] bg-[#f8fafc] border border-[#e2e8f0] px-2 py-1 rounded text-[#475569]">
-                      {tool}
-                    </span>
-                  ))}
-                </div>
-              </div>
-
-              {/* State Machine */}
-              <div className="p-5">
-                <p className="text-[11px] font-semibold text-[#94a3b8] uppercase tracking-wider mb-3">LangGraph Nodes</p>
-                <div className="space-y-1.5">
-                  {agent.stateNodes.map((node, i) => (
-                    <div key={node} className="flex items-center gap-2">
-                      <div className="w-5 h-5 rounded-full border border-[#e2e8f0] bg-[#f8fafc] flex items-center justify-center">
-                        <span className="text-[9px] font-semibold text-[#64748b]">{i + 1}</span>
-                      </div>
-                      <span className="text-[12px] font-mono text-[#475569]">{node}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        ))}
+      <div className="agents">
+        {AGENTS.map((agent) => {
+          const numbers = stats?.agents[agent.id];
+          return (
+            <section key={agent.id}>
+              <h2>{agent.name}</h2>
+              <p>{agent.does}</p>
+              <dl>
+                <dt>Listens for</dt>
+                <dd>{agent.listens}</dd>
+                <dt>Events handled</dt>
+                <dd>{failed ? "Not available" : stats ? (numbers?.processed ?? 0).toLocaleString() : "Loading"}</dd>
+                <dt>Sent to dead letters</dt>
+                <dd>{failed ? "Not available" : stats ? (numbers?.failed ?? 0).toLocaleString() : "Loading"}</dd>
+                <dt>Average time</dt>
+                <dd>{numbers ? `${numbers.average_ms} ms` : "None yet"}</dd>
+              </dl>
+            </section>
+          );
+        })}
       </div>
-    </div>
+      <div className="prose-page">
+        {stats && (
+          <>
+            <h2>What this server runs on</h2>
+            <p>
+              Events travel through {bus}. The organization lives in {stats.graph === "neo4j" ? "Neo4j" : "memory"}.{" "}
+              {stats.ai_model
+                ? `Failed deploys and questions go to ${stats.ai_model}. When its daily budget runs out, known failure patterns take over.`
+                : "No AI model is connected right now, so failed deploys are matched against known failure patterns."}
+            </p>
+          </>
+        )}
+        <h2>What is simulated</h2>
+        <p>
+          Jira, Notion, Slack and the deploy target. The agents call them through the same code they would use for the real
+          ones, and the results are kept in your sandbox.
+        </p>
+        <h2>What is kept</h2>
+        <p>
+          Your sandbox is private to this browser and expires after 24 hours. Things that look like passwords, keys or email
+          addresses are removed from what you type.
+        </p>
+        <h2>Run it on your own repository</h2>
+        <p>
+          The agents also accept signed GitHub webhooks and can use real Jira, Notion, Slack and AWS accounts. The{" "}
+          <a href="https://github.com/Ken-Kanike/ARTILLERY">source code</a> explains how to host it yourself.
+        </p>
+      </div>
+    </>
   );
 }

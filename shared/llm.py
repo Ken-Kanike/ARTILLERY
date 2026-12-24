@@ -3,7 +3,7 @@ Artilery Shared LLM Utilities — Unified LLM Interface.
 
 Provides a unified interface for LLM inference that automatically
 routes between:
-  - Google Gemini 2.5 Flash (primary — free API tier)
+  - Google Gemini (primary — free API tier)
   - AWS Bedrock (production mode)
   - Ollama (fallback if Gemini key not set)
 
@@ -30,16 +30,21 @@ from shared.config import get_settings
 logger = logging.getLogger("artilery.llm")
 
 
+class LLMUnavailable(RuntimeError):
+    """No model can answer right now. Callers fall back to rules."""
+
+
 async def invoke_llm(
     prompt: str,
     system: Optional[str] = None,
     max_tokens: int = 1024,
     temperature: float = 0.3,
+    json_output: bool = False,
 ) -> str:
     """Invoke the configured LLM.
 
     Routing priority:
-      1. Gemini 2.5 Flash (if GEMINI_API_KEY is set)
+      1. Gemini (if GEMINI_API_KEY is set)
       2. Bedrock (if production mode)
       3. Ollama (local fallback)
 
@@ -48,15 +53,29 @@ async def invoke_llm(
         system: Optional system prompt for role/behavior framing.
         max_tokens: Maximum response tokens.
         temperature: Sampling temperature.
+        json_output: Ask the model for JSON only.
 
     Returns:
         The LLM response text.
     """
     settings = get_settings()
 
+    if settings.SANDBOX:
+        from shared import pg
+        if not settings.GEMINI_API_KEY:
+            raise LLMUnavailable("No AI model is configured")
+        if not pg.allow("llm", settings.LLM_CALLS_PER_DAY, 86400):
+            raise LLMUnavailable("The daily AI budget is used up")
+        return await _invoke_gemini(prompt, system, max_tokens, temperature, json_output)
+
     # Priority 1: Gemini (free, fast, works everywhere)
     if settings.GEMINI_API_KEY:
-        return await _invoke_gemini(prompt, system, max_tokens, temperature)
+        try:
+            return await _invoke_gemini(prompt, system, max_tokens, temperature, json_output)
+        except Exception as exc:
+            if not settings.is_local:
+                raise
+            logger.warning("LLM | Gemini failed, trying Ollama | error=%s", exc)
 
     # Priority 2: Bedrock (production)
     if not settings.is_local:
@@ -71,39 +90,36 @@ async def _invoke_gemini(
     system: Optional[str],
     max_tokens: int,
     temperature: float,
+    json_output: bool,
 ) -> str:
-    """Invoke Google Gemini 2.5 Flash via the google-genai SDK."""
-    from google import genai
-    from google.genai import types
+    """Invoke Google Gemini over its REST API."""
+    import httpx
 
     settings = get_settings()
-    client = genai.Client(api_key=settings.GEMINI_API_KEY)
-
-    # Build the full prompt with system instruction prepended
-    full_prompt = prompt
+    body: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temperature},
+    }
     if system:
-        full_prompt = f"{system}\n\n{prompt}"
+        body["systemInstruction"] = {"parts": [{"text": system}]}
+    if json_output:
+        body["generationConfig"]["responseMimeType"] = "application/json"
 
-    try:
-        response = client.models.generate_content(
-            model=settings.GEMINI_MODEL,
-            contents=full_prompt,
-            config=types.GenerateContentConfig(
-                max_output_tokens=max_tokens,
-                temperature=temperature,
-            ),
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent",
+            headers={"x-goog-api-key": settings.GEMINI_API_KEY or ""},
+            json=body,
         )
-        result = response.text or ""
-        logger.info(
-            "LLM | gemini | model=%s | prompt_len=%d | response_len=%d",
-            settings.GEMINI_MODEL, len(full_prompt), len(result),
-        )
-        return result
-    except Exception as exc:
-        logger.error("LLM | Gemini error: %s", exc)
-        # Fall back to Ollama if Gemini fails
-        logger.info("LLM | Falling back to Ollama...")
-        return await _invoke_ollama(prompt, system, max_tokens, temperature)
+    if response.status_code != 200:
+        raise LLMUnavailable(f"Gemini returned HTTP {response.status_code}")
+    candidates = response.json().get("candidates") or [{}]
+    parts = candidates[0].get("content", {}).get("parts", [])
+    text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
+    if not text.strip():
+        raise LLMUnavailable("Gemini returned an empty answer")
+    logger.info("LLM | gemini | model=%s | response_len=%d", settings.GEMINI_MODEL, len(text))
+    return text
 
 
 async def _invoke_ollama(
@@ -192,6 +208,19 @@ async def _invoke_bedrock(
         settings.AWS_BEDROCK_MODEL_ID, len(prompt), len(text),
     )
     return text
+
+
+def parse_json_response(text: str) -> dict[str, Any]:
+    """Parse a JSON object from an LLM reply, allowing code fences or prose around it.
+
+    Raises:
+        ValueError: If the reply holds no JSON object.
+    """
+    start = text.find("{")
+    if start == -1:
+        raise ValueError("LLM reply contains no JSON object")
+    parsed, _ = json.JSONDecoder().raw_decode(text[start:])
+    return parsed
 
 
 def _fallback_response(prompt: str) -> str:

@@ -1,0 +1,29 @@
+# Render Blueprint: the API and agents on one free service.
+# In Render choose New > Blueprint and pick this repository. Render asks for the
+# values marked `sync: false`. See docs/DEPLOY.md.
+services:
+  - type: web
+    name: artilery-api
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile.app
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: SANDBOX
+        value: "true"
+      - key: RUN_WORKERS
+        value: "true"
+      - key: EVENT_BUS
+        value: postgres
+      - key: GRAPH_BACKEND
+        value: memory
+      - key: CLIENT_IP_HEADER
+        value: cf-connecting-ip
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

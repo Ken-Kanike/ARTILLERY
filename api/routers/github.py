@@ -78,6 +78,8 @@ def _extract_pr_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         "repo_full_name": repo.get("full_name", ""),
         "base_branch": base.get("ref", ""),
         "head_branch": branch_name,
+        "head_sha": head.get("sha", ""),
+        "commit_id": (pr.get("merge_commit_sha") if pr.get("merged") else None) or head.get("sha", ""),
         "files_changed": [],
         "service_name": _infer_service_name(repo.get("name", ""), pr_title=pr_title, branch_name=branch_name),
         "jira_ticket_key": _extract_jira_key(branch_name),
@@ -95,6 +97,9 @@ async def github_webhook(
     body = await request.body()
 
     # ── Signature Validation ─────────────────────────────────────────
+    if not settings.GITHUB_WEBHOOK_SECRET and not settings.is_local:
+        logger.error("WEBHOOK | GITHUB_WEBHOOK_SECRET is not set — refusing unsigned events")
+        raise HTTPException(status_code=503, detail="Webhook is not configured")
     if settings.GITHUB_WEBHOOK_SECRET:
         if not x_hub_signature_256:
             logger.warning("WEBHOOK | Missing signature header")

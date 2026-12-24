@@ -9,8 +9,8 @@ Provides data-source-specific retrieval for the RAG pipeline:
 
 from __future__ import annotations
 
-import json
 import logging
+import re
 from typing import Any
 
 from shared.config import get_settings
@@ -19,93 +19,41 @@ logger = logging.getLogger("artilery.chatbot.retrievers")
 
 
 async def retrieve_from_neo4j(question: str, intent: str, entities: dict[str, Any]) -> str:
-    """Query Neo4j graph based on intent and extracted entities."""
-    from shared.neo4j_utils import Neo4jClient
+    """Answer ownership, on-call, team and dependency questions from the graph."""
+    from shared.backends import get_graph
 
-    client = Neo4jClient()
-    results: list[dict[str, Any]] = []
-
+    graph = get_graph()
+    service = str(entities.get("service_name") or "").lower()
+    team = str(entities.get("team_name") or "").lower()
     try:
-        service = entities.get("service_name", "")
-        team = entities.get("team_name", "")
-
-        if intent == "service_owner" and service:
-            owner = client.get_service_owner(service)
-            if owner:
-                return (
-                    f"Service '{service}' is owned by {owner.get('developer_name', 'unknown')} "
-                    f"from team {owner.get('team_name', 'unknown')}. "
-                    f"Email: {owner.get('email', 'N/A')}. "
-                    f"Slack: {owner.get('slack_user_id', 'N/A')}."
-                )
-            return f"No owner found for service '{service}'."
-
-        elif intent == "on_call" and service:
-            results = client.execute_query(
-                "MATCH (d:Developer)-[oc:ON_CALL]->(s:Service {name: $service}) "
-                "RETURN d.name AS developer, d.email AS email, d.slack_user_id AS slack_id, "
-                "oc.start_date AS start_date, oc.end_date AS end_date",
-                {"service": service},
-            )
-            if results:
-                lines = [f"On-call for {service}:"]
-                for r in results:
-                    lines.append(f"  • {r['developer']} ({r['email']}) — {r.get('start_date', '')} to {r.get('end_date', '')}")
-                return "\n".join(lines)
-            return f"No on-call assignments found for '{service}'."
-
-        elif intent == "team_info" and team:
-            results = client.execute_query(
-                "MATCH (d:Developer)-[:MEMBER_OF]->(t:Team {name: $team}) "
-                "OPTIONAL MATCH (d)-[:HAS_SKILL]->(sk:Skill) "
-                "RETURN d.name AS developer, d.email AS email, "
-                "collect(DISTINCT sk.name) AS skills "
-                "ORDER BY d.name",
-                {"team": team},
-            )
-            if results:
-                lines = [f"Team '{team}' members:"]
-                for r in results:
-                    skills = ", ".join(r.get("skills", []))
-                    lines.append(f"  • {r['developer']} ({r['email']}) — Skills: {skills}")
-                return "\n".join(lines)
-            return f"No members found for team '{team}'."
-
-        elif intent == "service_owner":
-            # No specific service, list all
-            results = client.execute_query(
-                "MATCH (t:Team)-[:OWNS]->(s:Service) "
-                "RETURN s.name AS service, t.name AS team ORDER BY s.name"
-            )
-            if results:
-                lines = ["Service ownership:"]
-                for r in results:
-                    lines.append(f"  • {r['service']} → Team {r['team']}")
-                return "\n".join(lines)
-
-        # Fallback: general graph overview
-        results = client.execute_query(
-            "MATCH (n) RETURN DISTINCT labels(n) AS type, count(n) AS count"
-        )
-        lines = ["Knowledge graph overview:"]
-        for r in results:
-            lines.append(f"  • {r['type']}: {r['count']} nodes")
-        return "\n".join(lines)
-
+        if intent == "on_call":
+            rows = [r for r in graph.list_on_call() if service in ("", r["service"].lower())]
+            lines = [f"{r['developer']} is on call for {r['service']} (team {r['team']}), {r['start_date']} to {r['end_date']}." for r in rows]
+        elif intent == "team_info":
+            lines = []
+            for t in graph.list_teams():
+                if team in ("", t["name"].lower()):
+                    lines.append(f"Team {t['name']} owns {', '.join(t['services'])}. Members:")
+                    lines += [f"- {m['name']}: {', '.join(m['skills'])}" for m in t["members"]]
+        else:
+            lines = [
+                f"{s['name']} is owned by team {', '.join(s['teams'])}. On call: {', '.join(s['oncall']) or 'nobody'}. "
+                f"Depends on: {', '.join(s['dependencies']) or 'nothing'}."
+                for s in graph.list_services() if service in ("", s["name"].lower())
+            ]
+        return "\n".join(lines) or "The organization graph has no match for that name."
     except Exception as exc:
-        logger.warning("RETRIEVER | Neo4j failed | error=%s", exc)
+        logger.warning("RETRIEVER | Graph failed | error=%s", exc)
         return "Unable to query the knowledge graph at this time."
-
     finally:
-        client.close()
+        graph.close()
 
 
 async def retrieve_from_dynamo(question: str, intent: str, entities: dict[str, Any]) -> str:
     """Retrieve state from DynamoDB based on intent and entities."""
-    from shared.dynamo_utils import DynamoClient
-    import re
+    from shared.backends import get_state
 
-    dynamo = DynamoClient()
+    dynamo = get_state()
 
     try:
         if intent == "pr_status":
@@ -116,15 +64,14 @@ async def retrieve_from_dynamo(question: str, intent: str, entities: dict[str, A
                     pr_number = int(pr_match.group(1))
 
             if pr_number:
-                state = dynamo.get_pr_state(pr_number, "")
+                state = dynamo.find_pr_state(int(pr_number))
                 if state:
                     return (
                         f"PR #{pr_number}: {state.get('pr_title', 'N/A')}\n"
                         f"  Status: {state.get('status', 'unknown')}\n"
                         f"  Reviewer: {state.get('reviewer_name', 'not assigned')}\n"
                         f"  Service: {state.get('service_name', 'N/A')}\n"
-                        f"  Jira: {state.get('jira_ticket_key', 'N/A')}\n"
-                        f"  Created: {state.get('created_at', 'N/A')}"
+                        f"  Jira: {state.get('jira_ticket_key', 'N/A')}"
                     )
                 return f"No state found for PR #{pr_number}."
 
@@ -149,6 +96,16 @@ async def retrieve_from_dynamo(question: str, intent: str, entities: dict[str, A
 
 async def retrieve_from_vector_store(question: str, entities: dict[str, Any]) -> str:
     """Search ChromaDB for semantically similar events and logs."""
+    from shared import pg
+    if pg.enabled():
+        if re.search(r"\b(deploy|rollback|rolled back)", question, re.I):
+            wants_cause = bool(re.search(r"\b(why|fail|cause|wrong|broke)", question, re.I))
+            found = pg.recent_deployments(only_failures=wants_cause)
+            if found:
+                return "\n".join(f"- {line}" for line in found)
+            return "No failed deployments in this session." if wants_cause else "No deployments in this session yet."
+        return "\n".join(f"- {line}" for line in pg.search_activity(question, entities.get("service_name")))
+
     from shared.vector_store import VectorStore
 
     vs = VectorStore(collection_name="event_logs")
