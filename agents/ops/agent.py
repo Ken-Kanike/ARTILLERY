@@ -261,6 +261,13 @@ def compile() -> Any:
         source = "Known pattern" if found.get("engine") == "rules" else "AI"
         return f"{source} diagnosis of {state['service_name']}, {round(found.get('confidence', 0) * 100)}% sure: {found.get('root_cause')}"
 
+    def outcome(state: OpsState) -> str:
+        if state["rolled_back"]:
+            return "Rolled back automatically."
+        if (state["diagnosis"] or {}).get("confidence", 0) >= 0.8:
+            return "The cause is clear, but the fix needs a person, so nothing was rolled back."
+        return "Not sure enough to roll back, so a person decides."
+
     add("route_event", route_event_node, lambda s: f"Picked up {s['event_type']} for {s['service_name']}.")
     add("trigger_deploy", trigger_deploy_node, lambda s: (
         f"Started deployment {s['deployment_id']} of {s['service_name']} at {s['commit_id'][:7]}."))
@@ -268,8 +275,7 @@ def compile() -> Any:
         f"Read {len((s['error_logs'] or '').splitlines())} log lines from {s['deployment_id']}."))
     add("diagnose", diagnose_node, diagnosis)
     add("notify_failure", notify_failure_node, lambda s: (
-        "Told the developer and the ops channel. "
-        + ("Rolled back automatically." if s["rolled_back"] else "Not sure enough to roll back, so a person decides.")))
+        f"Told the developer and the ops channel. {outcome(s)}"))
     add("escalate", escalate_node, lambda s: (
         f"{s['service_name']} failed {s['failure_count']} times in a row. Escalated to the team lead."))
     add("resolve", resolve_node, lambda s: (
