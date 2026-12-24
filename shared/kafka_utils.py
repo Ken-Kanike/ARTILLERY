@@ -37,6 +37,7 @@ from typing import Any, Callable, Optional
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 from confluent_kafka.admin import AdminClient, NewTopic
 
+from shared import context, pg
 from shared.config import get_settings
 
 logger = logging.getLogger("artilery.kafka")
@@ -44,6 +45,19 @@ logger = logging.getLogger("artilery.kafka")
 # ── Structured log format ────────────────────────────────────────────────────
 LOG_FORMAT = "%(asctime)s | %(name)s | %(levelname)s | %(message)s"
 logging.basicConfig(format=LOG_FORMAT, level=logging.INFO)
+
+
+# Topics an agent consumes. Everything else is published for the record.
+TOPIC_AGENT = {
+    "bug.ingested": "triage",
+    "pr.opened": "review", "pr.reviewed": "review", "pr.approved": "review",
+    "deploy.triggered": "ops", "deploy.failed": "ops", "deploy.succeeded": "ops",
+}
+HANDLED_TOPICS = set(TOPIC_AGENT)
+
+
+class PermanentFailure(Exception):
+    """The handler already did its own retries. Go straight to the dead letter queue."""
 
 
 # =============================================================================
@@ -67,6 +81,8 @@ def build_event_envelope(
         "event_type": event_type,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "payload": payload,
+        "session_id": context.session_id.get(),
+        "correlation_id": context.correlation_id.get(),
     }
 
 
@@ -87,6 +103,9 @@ class KaosProducer:
 
     def __init__(self, config_overrides: Optional[dict[str, str]] = None) -> None:
         settings = get_settings()
+        self._producer: Any = None
+        if settings.EVENT_BUS == "postgres":
+            return
         producer_config = {
             **settings.get_kafka_config(),
             "client.id": "artilery-producer",
@@ -160,6 +179,14 @@ class KaosProducer:
             event_type=event_type or topic,
             payload=value,
         )
+        envelope["correlation_id"] = envelope["correlation_id"] or envelope["event_id"]
+        if pg.enabled() and not topic.endswith(".dlq"):
+            pg.record_event(envelope, topic, key, status="queued" if topic in HANDLED_TOPICS else "done")
+        if self._producer is None:
+            if topic in HANDLED_TOPICS:
+                from shared import pg_bus
+                pg_bus.enqueue(topic, key, envelope)
+            return
         serialized = json.dumps(envelope).encode("utf-8")
         key_bytes = key.encode("utf-8")
 
@@ -206,6 +233,8 @@ class KaosProducer:
 
     def flush(self, timeout: float = 10.0) -> int:
         """Flush all buffered messages. Returns number of messages still in queue."""
+        if self._producer is None:
+            return 0
         remaining = self._producer.flush(timeout)
         if remaining > 0:
             logger.warning("Producer flush timed out | remaining_messages=%d", remaining)
@@ -217,6 +246,50 @@ class KaosProducer:
 # =============================================================================
 # Consumer
 # =============================================================================
+
+def run_handler(
+    topic: str,
+    event: dict[str, Any],
+    handler: Callable[[dict[str, Any]], None],
+    max_attempts: int = 3,
+) -> Optional[str]:
+    """Handle one event with retries. Returns the final error, or None on success."""
+    event_id = event.get("event_id", "unknown")
+    tracked = pg.enabled() and "event_id" in event
+    # Both transports can deliver a message twice. Finished work is not redone.
+    if tracked and pg.event_status(event_id) in ("done", "dead", "replayed"):
+        logger.info("SKIPPED duplicate | topic=%s | event_id=%s", topic, event_id)
+        return None
+
+    started = time.perf_counter()
+    error: Optional[str] = None
+    attempt = 0
+    with context.event_context(event):
+        for attempt in range(1, max_attempts + 1):
+            logger.info("HANDLING | topic=%s | event_id=%s | attempt=%d/%d", topic, event_id, attempt, max_attempts)
+            if tracked:
+                pg.update_event(event, status="processing", attempts=attempt)
+            try:
+                handler(event)
+                error = None
+                break
+            except PermanentFailure as exc:
+                error = str(exc)
+                break
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                logger.warning("Handler failed | topic=%s | event_id=%s | error=%s", topic, event_id, exc)
+                if attempt < max_attempts:
+                    time.sleep(0.2 * 2 ** attempt)
+
+    if error is not None:
+        logger.error("Sending to DLQ | topic=%s | event_id=%s | error=%s", topic, event_id, error)
+    if tracked:
+        duration = int((time.perf_counter() - started) * 1000)
+        pg.update_event(event, status="dead" if error else "done", error=error, duration_ms=duration)
+        pg.count_result(TOPIC_AGENT.get(topic, "other"), error is not None, duration)
+    return error
+
 
 class KaosConsumer:
     """Confluent Cloud Kafka consumer with dead letter queue and graceful shutdown.
@@ -234,7 +307,7 @@ class KaosConsumer:
 
     def __init__(
         self,
-        topic: str,
+        topic: str | list[str],
         group_id: str,
         auto_offset_reset: str = "earliest",
         config_overrides: Optional[dict[str, str]] = None,
@@ -246,6 +319,9 @@ class KaosConsumer:
             "auto.offset.reset": auto_offset_reset,
             "enable.auto.commit": True,
             "auto.commit.interval.ms": 5000,
+            # Offsets are stored only after a message is handled, so a crash
+            # redelivers it instead of losing it.
+            "enable.auto.offset.store": False,
             "session.timeout.ms": 30000,
             "max.poll.interval.ms": 300000,
         }
@@ -254,6 +330,7 @@ class KaosConsumer:
 
         self._consumer = Consumer(consumer_config)
         self._topic = topic
+        self._topics = [topic] if isinstance(topic, str) else list(topic)
         self._running = True
         self._dlq_producer: Optional[KaosProducer] = None
 
@@ -334,7 +411,7 @@ class KaosConsumer:
         3 times for the same message, the message is sent to {topic}.dlq.
         """
         self._setup_signal_handlers()
-        self._consumer.subscribe([self._topic])
+        self._consumer.subscribe(self._topics)
         logger.info("Consumer subscribed | topic=%s — entering poll loop", self._topic)
 
         try:
@@ -363,46 +440,23 @@ class KaosConsumer:
                         msg.topic(), parse_err,
                     )
                     self._send_to_dlq(msg.topic(), raw_value, str(parse_err))
+                    self._consumer.store_offsets(msg)
                     continue
 
-                # Attempt to handle the message with retries.
-                last_error: Exception | None = None
-                for attempt in range(1, self.MAX_HANDLER_RETRIES + 1):
-                    try:
-                        logger.info(
-                            "HANDLING | topic=%s | event_id=%s | attempt=%d/%d",
-                            msg.topic(),
-                            event.get("event_id", "unknown"),
-                            attempt,
-                            self.MAX_HANDLER_RETRIES,
-                        )
-                        handler(event)
-                        last_error = None
-                        break
-                    except Exception as handler_err:
-                        last_error = handler_err
-                        logger.warning(
-                            "Handler failed | topic=%s | event_id=%s | attempt=%d/%d | error=%s",
-                            msg.topic(),
-                            event.get("event_id", "unknown"),
-                            attempt,
-                            self.MAX_HANDLER_RETRIES,
-                            handler_err,
-                        )
-
+                last_error = run_handler(msg.topic(), event, handler, self.MAX_HANDLER_RETRIES)
                 if last_error is not None:
-                    logger.error(
-                        "Handler exhausted retries — sending to DLQ | topic=%s | event_id=%s",
-                        msg.topic(),
-                        event.get("event_id", "unknown"),
-                    )
-                    self._send_to_dlq(msg.topic(), raw_value, str(last_error))
+                    self._send_to_dlq(msg.topic(), raw_value, last_error)
+                self._consumer.store_offsets(msg)
 
         except KafkaException as exc:
             logger.error("Fatal consumer error | error=%s", exc)
             raise
         finally:
             self.close()
+
+    def stop(self) -> None:
+        """Ask the consume loop to finish the current message and exit."""
+        self._running = False
 
     # ── Cleanup ──────────────────────────────────────────────────────────
 
@@ -440,7 +494,7 @@ def create_topics(
         topics: List of topic names to create.
         num_partitions: Number of partitions per topic.
         replication_factor: Replication factor per topic. Auto-detected:
-                            1 for local mode, 3 for production.
+                            3 on Confluent Cloud, otherwise 1.
         retention_ms: Retention period in milliseconds (default 7 days).
 
     Returns:
@@ -448,7 +502,7 @@ def create_topics(
     """
     settings = get_settings()
     if replication_factor is None:
-        replication_factor = 1 if settings.is_local else 3
+        replication_factor = 3 if settings.CONFLUENT_API_KEY and not settings.is_local else 1
 
     admin = get_admin_client()
     new_topics = [
