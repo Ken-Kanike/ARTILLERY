@@ -169,9 +169,9 @@ class ArtilerySettings(BaseSettings):
         default=None,
         description="Google Gemini API key (free from aistudio.google.com)",
     )
-    GEMINI_BASE_URL: str = Field(
-        default="https://generativelanguage.googleapis.com",
-        description="Gemini API address. Tests point this at a stand-in",
+    AI_STAND_IN_URL: Optional[str] = Field(
+        default=None,
+        description="Tests only: send every AI provider's calls to this address instead",
     )
     GEMINI_MODEL: str = Field(
         default="gemini-3.5-flash-lite",

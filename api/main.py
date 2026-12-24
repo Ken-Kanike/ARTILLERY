@@ -107,7 +107,7 @@ def stats() -> dict[str, Any]:
         "event_bus": settings.EVENT_BUS,
         "graph": settings.GRAPH_BACKEND,
         "ai_model": settings.GEMINI_MODEL if settings.GEMINI_API_KEY else None,
-        "own_key_model": settings.GEMINI_MODEL if settings.SANDBOX and settings.RUN_WORKERS else None,
+        "own_keys": settings.SANDBOX and settings.RUN_WORKERS,
         "agents": {
             a["agent"]: {
                 "processed": a["processed"], "failed": a["failed"],
