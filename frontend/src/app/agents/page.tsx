@@ -65,7 +65,8 @@ export default function HowItWorks() {
               Events travel through {bus}. The organization lives in {stats.graph === "neo4j" ? "Neo4j" : "memory"}.{" "}
               {stats.ai_model
                 ? `Failed deploys and questions go to ${stats.ai_model}. When its daily budget runs out, known failure patterns take over.`
-                : "No AI model is connected right now, so failed deploys are matched against known failure patterns."}
+                : "Without an AI model, failed deploys are matched against known failure patterns."}{" "}
+              {stats.own_key_model && `You can add your own Gemini key in the control room to use ${stats.own_key_model}.`}
             </p>
           </>
         )}
@@ -77,7 +78,8 @@ export default function HowItWorks() {
         <h2>What is kept</h2>
         <p>
           Your sandbox is private to this browser and expires after 24 hours. Things that look like passwords, keys or email
-          addresses are removed from what you type.
+          addresses are removed from what you type. If you add a Gemini key, it stays in the server&apos;s memory for this
+          sandbox only and is dropped after an hour without use. It is never written to the database or the logs.
         </p>
         <h2>Run it on your own repository</h2>
         <p>

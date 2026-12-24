@@ -287,6 +287,26 @@
     color: var(--red);
   }
 
+  /* Own Gemini key */
+  .ai-key {
+    margin-top: 2rem;
+    padding-top: 1rem;
+    border-top: 2px solid var(--ink);
+  }
+  .ai-key > p {
+    margin-top: 0.3rem;
+  }
+  .ai-key form,
+  .ai-key > button {
+    margin-top: 0.9rem;
+  }
+  .ai-key a {
+    text-decoration: underline;
+  }
+  .ask .ai-key {
+    margin-top: 3rem;
+  }
+
   /* Results */
   .shelf,
   .outbox {

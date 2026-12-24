@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import { AiKey } from "@/components/ai-key";
 import { useSession } from "@/lib/session";
 import { useAction } from "@/lib/use-action";
 
@@ -96,6 +97,7 @@ export default function Ask() {
         </button>
       </form>
       {error && <p role="alert" className="problem">{error}</p>}
+      <AiKey />
     </div>
   );
 }
