@@ -237,6 +237,61 @@
     gap: 0.6rem;
   }
 
+  /* Agent map */
+  .agent-map {
+    margin-bottom: 1.75rem;
+  }
+  .ask .agent-map {
+    margin-top: 2.5rem;
+  }
+  .agent-map svg {
+    width: 100%;
+    margin-top: 0.7rem;
+  }
+  .map-tall {
+    display: none;
+    max-width: 24rem;
+  }
+  .wire {
+    fill: none;
+    stroke: var(--seam);
+    stroke-width: 5;
+    transition: stroke 0.25s;
+  }
+  .wire-lit {
+    stroke: var(--blue);
+  }
+  .hub rect {
+    fill: var(--ink);
+  }
+  .hub text {
+    fill: #fff;
+    font-size: 16px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .agent rect {
+    fill: var(--plate);
+    stroke: var(--ink);
+    stroke-width: 2.5;
+  }
+  .agent text {
+    font-size: 15px;
+    fill: var(--soft);
+  }
+  .agent .agent-name {
+    font-size: 18px;
+    font-weight: 750;
+    fill: var(--ink);
+  }
+  .agent.signal-off .signal-lamp {
+    fill: var(--seam);
+  }
+  .signal-retrying .signal-lamp {
+    fill: var(--amber);
+    animation: blink 0.7s steps(2, jump-none) infinite;
+  }
+
   /* Controls and log */
   .desk {
     display: grid;
@@ -295,6 +350,7 @@
   }
   .ai-key p {
     margin-top: 0.3rem;
+    overflow-wrap: anywhere;
   }
   .ai-key a,
   .models a {
@@ -302,62 +358,6 @@
   }
   .ask .ai-key {
     margin-top: 3rem;
-  }
-
-  /* Results */
-  .shelf,
-  .outbox {
-    margin-top: 3rem;
-  }
-  .outbox {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 2.5rem;
-  }
-  .rows {
-    margin-top: 0.6rem;
-  }
-  .rows li {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 0.75rem;
-    padding: 0.55rem 0 0.45rem;
-    border-top: 1px solid var(--seam);
-    overflow-wrap: anywhere;
-  }
-  .rows li > :last-child {
-    margin-left: auto;
-  }
-  .rows li > span:nth-child(2) {
-    flex: 1 1 12rem;
-    margin-left: 0;
-  }
-  .report {
-    margin-top: 0.8rem;
-    padding: 1rem 1.25rem;
-    background: var(--plate);
-  }
-  .report header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 0.2rem 0.9rem;
-  }
-  .report summary {
-    cursor: pointer;
-    padding: 0.5rem 0;
-    font-weight: 650;
-    overflow-wrap: anywhere;
-  }
-  .diagnosis {
-    display: grid;
-    gap: 0.35rem;
-    margin-top: 0.4rem;
-    max-width: 65ch;
-  }
-  .diagnosis ul {
-    list-style: disc;
-    padding-left: 1.2rem;
   }
   .models {
     max-width: 46rem;
@@ -410,6 +410,61 @@
     border-color: var(--ink);
     background: var(--plate);
     font-weight: 700;
+  }
+
+  /* Results */
+  .shelf,
+  .outbox {
+    margin-top: 3rem;
+  }
+  .outbox {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2.5rem;
+  }
+  .rows {
+    margin-top: 0.6rem;
+  }
+  .rows li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 0.75rem;
+    padding: 0.55rem 0 0.45rem;
+    border-top: 1px solid var(--seam);
+    overflow-wrap: anywhere;
+  }
+  .rows li > :last-child {
+    margin-left: auto;
+  }
+  .rows li > span:nth-child(2) {
+    flex: 1 1 12rem;
+    margin-left: 0;
+  }
+  .report {
+    margin-top: 0.8rem;
+    padding: 1rem 1.25rem;
+    background: var(--plate);
+  }
+  .report header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.2rem 0.9rem;
+  }
+  .report summary {
+    cursor: pointer;
+    padding: 0.5rem 0;
+    font-weight: 650;
+  }
+  .diagnosis {
+    display: grid;
+    gap: 0.35rem;
+    margin-top: 0.4rem;
+    max-width: 65ch;
+  }
+  .diagnosis ul {
+    list-style: disc;
+    padding-left: 1.2rem;
   }
   .state {
     font-weight: 700;
@@ -620,6 +675,12 @@
       display: block;
       max-width: 24rem;
       margin: 0 auto;
+    }
+    .map-wide {
+      display: none;
+    }
+    .map-tall {
+      display: block;
     }
     .log li {
       grid-template-columns: 4rem minmax(0, 1fr);

@@ -1,5 +1,6 @@
 "use client";
 
+import { AgentMap } from "@/components/agent-map";
 import { AiKey } from "@/components/ai-key";
 import { Controls } from "@/components/controls";
 import { DeploymentReport, Log, YourTurn } from "@/components/results";
@@ -37,7 +38,10 @@ export default function ControlRoom() {
           <Controls />
           <AiKey />
         </div>
-        <Log steps={steps} />
+        <div>
+          <AgentMap events={events} steps={steps} prs={prs} acting={state.steps[state.steps.length - steps.length - 1]?.agent} />
+          <Log steps={steps} />
+        </div>
       </div>
 
       {deployments.length > 0 && (

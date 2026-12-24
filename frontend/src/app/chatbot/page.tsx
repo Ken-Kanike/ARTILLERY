@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import { AgentMap } from "@/components/agent-map";
 import { AiKey } from "@/components/ai-key";
 import { useSession } from "@/lib/session";
 import { useAction } from "@/lib/use-action";
@@ -20,7 +21,7 @@ const QUESTIONS = [
 ];
 
 export default function Ask() {
-  const { call } = useSession();
+  const { call, state } = useSession();
   const { busy, error, run } = useAction();
   const [turns, setTurns] = useState<Turn[]>([]);
   const [text, setText] = useState("");
@@ -98,6 +99,7 @@ export default function Ask() {
       </form>
       {error && <p role="alert" className="problem">{error}</p>}
       <AiKey />
+      <AgentMap events={state.events} steps={state.steps} prs={state.artifacts.pr} asking={busy} />
     </div>
   );
 }
