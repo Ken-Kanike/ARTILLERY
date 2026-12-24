@@ -10,19 +10,50 @@ Starts the real API and agents and talks to them over HTTP, as a browser would.
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
+import psycopg
 import pytest
 
 DATABASE = os.getenv("TEST_DATABASE_URL")
 KAFKA = os.getenv("TEST_KAFKA")
+server_log = None  # path of the running server's output, set by the fixture
 pytestmark = pytest.mark.skipif(not DATABASE, reason="TEST_DATABASE_URL is not set")
+
+
+GOOD_KEY = "visitor-key-" + "g" * 20
+SPENT_KEY = "visitor-key-" + "s" * 20
+
+
+class FakeGemini(BaseHTTPRequestHandler):
+    """Stands in for Google: accepts two keys, one of which has no quota left."""
+
+    def _reply(self, status: int, body: dict) -> None:
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._reply(200 if self.headers["x-goog-api-key"] in (GOOD_KEY, SPENT_KEY) else 400, {})
+
+    def do_POST(self) -> None:  # noqa: N802
+        self.rfile.read(int(self.headers["Content-Length"]))
+        if self.headers["x-goog-api-key"] != GOOD_KEY:
+            return self._reply(429, {})
+        text = json.dumps({"root_cause": "Found by the model", "suggested_fix": "Fix it", "confidence": 0.95, "auto_fixable": True})
+        self._reply(200, {"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+    def log_message(self, *args) -> None:
+        pass
 
 
 class Visitor:
@@ -65,15 +96,17 @@ def idle(state: dict) -> bool:
 
 
 @pytest.fixture(scope="module", params=["postgres", "kafka"])
-def base(request):
+def base(request, tmp_path_factory):
     bus = request.param
     if bus == "kafka" and not KAFKA:
         pytest.skip("TEST_KAFKA is not set")
+    gemini = ThreadingHTTPServer(("127.0.0.1", 0), FakeGemini)
+    threading.Thread(target=gemini.serve_forever, daemon=True).start()
     env = {
         **os.environ, "SANDBOX": "true", "RUN_WORKERS": "true", "ARTILERY_ENV": "production",
         "DATABASE_URL": DATABASE, "EVENT_BUS": bus, "GRAPH_BACKEND": "memory", "GEMINI_API_KEY": "",
         "KAFKA_BOOTSTRAP_SERVERS": KAFKA or "", "CLIENT_IP_HEADER": "x-test-ip",
-        "ACTIONS_PER_HOUR": "500", "SLACK_BOT_TOKEN": "must-not-be-used",
+        "GEMINI_BASE_URL": f"http://127.0.0.1:{gemini.server_port}", "ACTIONS_PER_HOUR": "500", "SLACK_BOT_TOKEN": "must-not-be-used",
     }
     if bus == "kafka" and os.getenv("TEST_NEO4J_URI"):
         env |= {
@@ -83,8 +116,12 @@ def base(request):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    process = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "api.main:app", "--port", str(port), "--log-level", "warning"], env=env)
+    log = tmp_path_factory.mktemp("api") / "output.log"
+    request.module.server_log = log
+    with log.open("w") as output:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "api.main:app", "--port", str(port)],
+            env=env, stdout=output, stderr=subprocess.STDOUT)
     url = f"http://127.0.0.1:{port}"
     try:
         for _ in range(150):
@@ -95,11 +132,12 @@ def base(request):
                 pass
             time.sleep(0.2)
         else:
-            pytest.fail("The API did not start")
+            pytest.fail(f"The API did not start:\n{log.read_text()[-3000:]}")
         yield url
     finally:
         process.terminate()
         process.wait(20)
+        gemini.shutdown()
 
 
 @pytest.fixture
@@ -200,6 +238,45 @@ def test_chatbot_answers_from_the_graph_and_the_session(visitor) -> None:
     assert len(visitor.http.get("/chat").json()["turns"]) == 12
 
 
+def last_diagnosis(visitor: Visitor) -> dict:
+    """Break one more deploy and return its diagnosis."""
+    number = visitor.ship("port_conflict")
+    mine = lambda s: [d for d in s["artifacts"].get("deploy", []) if d.get("pr_number") == number and d.get("diagnosis")]
+    return mine(visitor.wait(mine))[0]["diagnosis"]
+
+
+def test_visitor_can_bring_and_remove_a_gemini_key(visitor, base) -> None:
+    assert visitor.state()["ai"]["source"] == "rules"
+    assert visitor.post("/sandbox/ai-key", key=f" {GOOD_KEY} ")["source"] == "visitor"
+    assert last_diagnosis(visitor)["engine"] == "ai"
+    assert Visitor(base).state()["ai"]["source"] == "rules"
+
+    assert visitor.post("/sandbox/ai-key/remove")["source"] == "rules"
+    assert last_diagnosis(visitor)["engine"] == "rules"
+
+    # The key must not have leaked anywhere it could be read later.
+    assert GOOD_KEY not in visitor.http.get("/sandbox/state").text
+    assert GOOD_KEY not in server_log.read_text()
+    with psycopg.connect(DATABASE) as db:
+        tables = [r[0] for r in db.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")]
+        for table in tables:
+            found = db.execute(f'SELECT count(*) FROM "{table}" t WHERE t::text LIKE %s', (f"%{GOOD_KEY}%",)).fetchone()
+            assert found[0] == 0, table
+
+
+def test_bad_gemini_key_is_refused(visitor) -> None:
+    for key, message in (("short", "does not look like"), ("x" * 39, "did not accept")):
+        response = visitor.http.post("/sandbox/ai-key", json={"key": key})
+        assert response.status_code == 422 and message in response.json()["detail"]
+    assert visitor.state()["ai"]["source"] == "rules"
+
+
+def test_spent_gemini_key_falls_back_to_rules_and_says_why(visitor) -> None:
+    visitor.post("/sandbox/ai-key", key=SPENT_KEY)
+    assert last_diagnosis(visitor)["engine"] == "rules"
+    assert "no quota" in visitor.state()["ai"]["problem"]
+
+
 def test_visitors_cannot_see_each_other(visitor, base) -> None:
     visitor.post("/sandbox/bugs", service="PaymentService", description="Private words here")
     visitor.wait(lambda s: s["steps"] and idle(s))
@@ -227,4 +304,7 @@ def test_chat_is_rate_limited_per_visitor(base) -> None:
 
 def test_unchanged_state_is_cheap(visitor) -> None:
     revision = visitor.state()["revision"]
-    assert visitor.http.get("/sandbox/state", params={"revision": revision}).json() == {"revision": revision, "changed": False}
+    assert visitor.http.get("/sandbox/state", params={"revision": revision}).json() == {
+        "revision": revision, "changed": False,
+        "ai": {"source": "rules", "problem": None, "can_add_key": True},
+    }
