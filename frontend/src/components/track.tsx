@@ -98,7 +98,8 @@ function Diagram({ signals, tall }: { signals: Record<string, Signal>; tall: boo
   const at = (id: string) => STATIONS.find((s) => s.id === id)![tall ? "tall" : "wide"];
   return (
     <svg viewBox={tall ? "0 0 360 490" : "0 0 1040 330"} className={tall ? "track track-tall" : "track track-wide"} role="img" aria-label={describe(signals)}>
-      {SECTIONS.map(([from, to]) => {
+      {/* Lit sections last, so an unused branch never covers them. */}
+      {SECTIONS.toSorted((a, b) => Number(signals[a[1]] !== "off") - Number(signals[b[1]] !== "off")).map(([from, to]) => {
         const [x1, y1] = at(from);
         const [x2, y2] = at(to);
         const lit = signals[to] !== "off";
