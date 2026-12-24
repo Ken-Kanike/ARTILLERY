@@ -194,6 +194,19 @@ async def _invoke_bedrock(
     return text
 
 
+def parse_json_response(text: str) -> dict[str, Any]:
+    """Parse a JSON object from an LLM reply, allowing code fences or prose around it.
+
+    Raises:
+        ValueError: If the reply holds no JSON object.
+    """
+    start = text.find("{")
+    if start == -1:
+        raise ValueError("LLM reply contains no JSON object")
+    parsed, _ = json.JSONDecoder().raw_decode(text[start:])
+    return parsed
+
+
 def _fallback_response(prompt: str) -> str:
     """Generate a structured fallback when no LLM is available.
 

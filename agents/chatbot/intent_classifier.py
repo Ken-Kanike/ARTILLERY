@@ -107,14 +107,14 @@ async def classify_intent(question: str) -> dict[str, Any]:
 
 
 async def _classify_with_bedrock(question: str) -> dict[str, Any]:
-    from shared.llm import invoke_llm
+    from shared.llm import invoke_llm, parse_json_response
     response = await invoke_llm(
         prompt=CLASSIFICATION_PROMPT + question,
         system="You are an intent classifier. Respond ONLY with valid JSON.",
         max_tokens=256,
         temperature=0.1,
     )
-    parsed = json.loads(response)
+    parsed = parse_json_response(response)
     intent = parsed.get("intent", "general")
     if intent not in DATA_SOURCE_MAP:
         intent = "general"

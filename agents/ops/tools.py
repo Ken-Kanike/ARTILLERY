@@ -208,8 +208,7 @@ Analyze the failure and respond in this exact JSON format:
 }}"""
 
     try:
-        from shared.llm import invoke_llm
-        import asyncio
+        from shared.llm import invoke_llm, parse_json_response
 
         answer = await invoke_llm(
             prompt=prompt,
@@ -222,7 +221,7 @@ Analyze the failure and respond in this exact JSON format:
         logger.info("OPS | LLM diagnosis received | len=%d", len(answer))
 
         # Parse JSON from response
-        diagnosis = json.loads(answer)
+        diagnosis = parse_json_response(answer)
 
         # Save diagnosis to S3
         try:

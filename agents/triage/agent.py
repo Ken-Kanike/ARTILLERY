@@ -78,6 +78,9 @@ async def query_owner_node(state: TriageState) -> TriageState:
 async def create_jira_node(state: TriageState) -> TriageState:
     """Create a Jira ticket for the bug."""
     logger.info("TRIAGE | Entering node: create_jira_node | bug_id=%s", state["bug_id"])
+    if state["jira_ticket"].get("ticket_key"):
+        logger.info("TRIAGE | Jira ticket already created, skipping | bug_id=%s", state["bug_id"])
+        return {**state, "error": None}
     try:
         result = await tools.create_jira_ticket(
             summary=f"[{state['severity']}] {state['service_name']} — {state['bug_id']}",
@@ -96,6 +99,9 @@ async def create_jira_node(state: TriageState) -> TriageState:
 async def create_notion_node(state: TriageState) -> TriageState:
     """Create a Notion page mirroring the Jira ticket."""
     logger.info("TRIAGE | Entering node: create_notion_node | bug_id=%s", state["bug_id"])
+    if state["notion_page"].get("page_id"):
+        logger.info("TRIAGE | Notion page already created, skipping | bug_id=%s", state["bug_id"])
+        return {**state, "error": None}
     try:
         result = await tools.create_notion_page(
             title=f"[{state['bug_id']}] {state['service_name']} — {state['severity']}",

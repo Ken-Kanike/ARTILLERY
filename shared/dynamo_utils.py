@@ -78,7 +78,18 @@ class DynamoClient:
             **{k: v for k, v in state.items() if v is not None},
         }
         table.put_item(Item=item)
+        # Pointer so a PR can be found by number alone (e.g. from the chatbot).
+        table.put_item(Item={"pk": f"pr_index#{pr_number}", "sk": repo, "updated_at": now})
         logger.info("DYNAMO | PR state saved | pr=%s/%d", repo, pr_number)
+
+    def find_pr_state(self, pr_number: int) -> Optional[dict[str, Any]]:
+        """Find a PR by number alone. If several repos share it, return the newest."""
+        response = self._get_table().query(
+            KeyConditionExpression="pk = :pk",
+            ExpressionAttributeValues={":pk": f"pr_index#{pr_number}"},
+        )
+        matches = sorted(response.get("Items", []), key=lambda i: i.get("updated_at", ""), reverse=True)
+        return self.get_pr_state(pr_number, matches[0]["sk"]) if matches else None
 
     def update_pr_state(self, pr_number: int, repo: str, updates: dict[str, Any]) -> None:
         """Update specific fields in PR state."""
@@ -139,6 +150,10 @@ class DynamoClient:
                 logger.info("DYNAMO | Duplicate event detected | key=%s", key)
                 return False
             raise
+
+    def release_idempotency_key(self, key: str) -> None:
+        """Free a key whose work failed, so a retry can claim it again."""
+        self._get_table().delete_item(Key={"pk": f"idempotency#{key}", "sk": "lock"})
 
     # ── Chat History ─────────────────────────────────────────────────────
 

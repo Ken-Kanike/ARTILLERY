@@ -36,7 +36,8 @@ class TestOpsAgentIntegration:
     @patch("agents.ops.tools.diagnose_with_bedrock", new_callable=AsyncMock)
     @patch("agents.ops.tools.notify_ops_channel", new_callable=AsyncMock)
     @patch("agents.ops.tools.notify_developer_failure", new_callable=AsyncMock)
-    def test_failure_diagnosis_flow(self, mock_dev_notify, mock_notify, mock_diagnose, mock_logs, mock_s3_cls, deploy_failed_event) -> None:
+    @patch("agents.ops.tools.trigger_rollback", new_callable=AsyncMock)
+    def test_failure_diagnosis_flow(self, mock_rollback, mock_dev_notify, mock_notify, mock_diagnose, mock_logs, mock_s3_cls, deploy_failed_event) -> None:
         mock_logs.return_value = "ERROR: Health check failed\nERROR: Connection refused"
         mock_diagnose.return_value = {
             "root_cause": "Application failed to bind to port 8080",
@@ -55,3 +56,4 @@ class TestOpsAgentIntegration:
         assert result["diagnosis"]["confidence"] == 0.9
         assert result["slack_notified"] is True
         mock_diagnose.assert_called_once()
+        mock_rollback.assert_called_once()

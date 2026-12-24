@@ -116,7 +116,7 @@ async def retrieve_state(query: str, intent: str) -> dict[str, Any]:
             pr_match = re.search(r"#?(\d+)", query)
             if pr_match:
                 pr_num = int(pr_match.group(1))
-                state = dynamo.get_pr_state(pr_num, "")
+                state = dynamo.find_pr_state(pr_num)
                 if state:
                     result = {"pr_state": state}
 

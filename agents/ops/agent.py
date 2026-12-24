@@ -60,10 +60,14 @@ async def route_event_node(state: OpsState) -> OpsState:
 async def trigger_deploy_node(state: OpsState) -> OpsState:
     """Trigger a CodeDeploy deployment."""
     logger.info("OPS | Entering trigger_deploy_node | service=%s", state["service_name"])
+    if not state.get("github_repo") or not state.get("commit_id"):
+        error = "deploy.triggered event has no github_repo or commit_id"
+        logger.error("OPS | %s | service=%s", error, state["service_name"])
+        return {**state, "error": error}
     try:
         result = await ops_tools.trigger_codedeploy(
-            application_name=state.get("application_name", state["service_name"]),
-            deployment_group=state.get("deployment_group", f"{state['service_name']}-group"),
+            application_name=state.get("application_name") or state["service_name"],
+            deployment_group=state.get("deployment_group") or f"{state['service_name']}-group",
             github_repo=state.get("github_repo", ""),
             commit_id=state.get("commit_id", ""),
             pr_number=state.get("pr_number", 0),

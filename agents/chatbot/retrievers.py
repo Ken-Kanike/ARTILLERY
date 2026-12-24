@@ -116,7 +116,7 @@ async def retrieve_from_dynamo(question: str, intent: str, entities: dict[str, A
                     pr_number = int(pr_match.group(1))
 
             if pr_number:
-                state = dynamo.get_pr_state(pr_number, "")
+                state = dynamo.find_pr_state(int(pr_number))
                 if state:
                     return (
                         f"PR #{pr_number}: {state.get('pr_title', 'N/A')}\n"

@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from typing import Any, Optional
 
 from shared.config import get_settings
@@ -108,16 +109,19 @@ class VectorStore:
 
     @staticmethod
     def _hash_embedding(text: str, dim: int = 1536) -> list[float]:
-        """Deterministic hash-based fallback embedding (for when Bedrock is unavailable)."""
-        h = hashlib.sha512(text.encode("utf-8")).digest()
-        # Expand hash to fill dimension
-        expanded = h * ((dim * 4 // len(h)) + 1)
-        import struct
+        """Deterministic word-hashing embedding (for when Bedrock is unavailable).
 
-        values = struct.unpack(f"{dim}f", expanded[: dim * 4])
-        # Normalize
-        magnitude = max(sum(v * v for v in values) ** 0.5, 1e-10)
-        return [v / magnitude for v in values]
+        Texts that share words get similar vectors, so search still works by keyword.
+        """
+        vector = [0.0] * dim
+        for word in re.findall(r"[a-z0-9]+", text.lower()):
+            digest = hashlib.sha256(word.encode("utf-8")).digest()
+            sign = 1.0 if digest[4] & 1 else -1.0
+            vector[int.from_bytes(digest[:4], "big") % dim] += sign
+        magnitude = sum(v * v for v in vector) ** 0.5
+        if magnitude == 0:
+            vector[0] = magnitude = 1.0
+        return [v / magnitude for v in vector]
 
     # ── Public API ───────────────────────────────────────────────────────
 

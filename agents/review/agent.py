@@ -31,6 +31,9 @@ class ReviewState(TypedDict):
     pr_url: str
     pr_author_login: str
     pr_author_slack_id: str
+    repo_full_name: str
+    commit_id: str
+    head_sha: str
     service_name: str
     jira_ticket_key: Optional[str]
     notion_page_id: Optional[str]
@@ -46,8 +49,30 @@ class ReviewState(TypedDict):
 # ── Nodes ────────────────────────────────────────────────────────────────────
 
 async def route_event_node(state: ReviewState) -> ReviewState:
+    """Restore what pr.opened saved, since each event starts from a fresh state."""
     logger.info("REVIEW | Routing event | type=%s | pr=#%d", state["event_type"], state["pr_number"])
-    return {**state, "error": None}
+    if state["event_type"] not in ("pr.approved", "pr.reviewed"):
+        return {**state, "error": None}
+
+    saved: dict[str, Any] = {}
+    try:
+        saved = DynamoClient().get_pr_state(state["pr_number"], state["service_name"]) or {}
+    except Exception as exc:
+        logger.warning("REVIEW | Could not load PR state | pr=#%d | error=%s", state["pr_number"], exc)
+
+    reviewer = state.get("reviewer")
+    if not reviewer and saved.get("reviewer_name"):
+        reviewer = {
+            "reviewer_name": saved["reviewer_name"],
+            "reviewer_slack_id": saved.get("reviewer_slack_id", ""),
+        }
+    return {
+        **state,
+        "reviewer": reviewer,
+        "jira_ticket_key": saved.get("jira_ticket_key") or state.get("jira_ticket_key"),
+        "notion_page_id": state.get("notion_page_id") or saved.get("notion_page_id"),
+        "error": None,
+    }
 
 
 async def assign_reviewer_node(state: ReviewState) -> ReviewState:
@@ -66,7 +91,7 @@ async def assign_reviewer_node(state: ReviewState) -> ReviewState:
 async def notify_reviewer_node(state: ReviewState) -> ReviewState:
     logger.info("REVIEW | Entering node: notify_reviewer | pr=#%d", state["pr_number"])
     try:
-        reviewer = state.get("reviewer", {})
+        reviewer = state.get("reviewer") or {}
         if reviewer:
             await tools.notify_reviewer_slack(
                 reviewer_slack_id=reviewer.get("reviewer_slack_id", ""),
@@ -86,7 +111,7 @@ async def sync_integrations_node(state: ReviewState) -> ReviewState:
     """Auto-create Jira ticket (if missing), add PR comment, create Notion tracking page."""
     logger.info("REVIEW | Entering node: sync_integrations | pr=#%d", state["pr_number"])
     try:
-        reviewer = state.get("reviewer", {})
+        reviewer = state.get("reviewer") or {}
         reviewer_name = reviewer.get("reviewer_name", "") if reviewer else ""
 
         # Ensure Jira ticket exists and add PR comment
@@ -118,7 +143,7 @@ async def save_state_node(state: ReviewState) -> ReviewState:
     logger.info("REVIEW | Entering node: save_state | pr=#%d", state["pr_number"])
     try:
         dynamo = DynamoClient()
-        reviewer = state.get("reviewer", {})
+        reviewer = state.get("reviewer") or {}
         dynamo.save_pr_state(state["pr_number"], state["service_name"], {
             "pr_title": state["pr_title"],
             "pr_url": state["pr_url"],
@@ -127,6 +152,8 @@ async def save_state_node(state: ReviewState) -> ReviewState:
             "jira_ticket_key": state.get("jira_ticket_key"),
             "reviewer_slack_id": reviewer.get("reviewer_slack_id", ""),
             "reviewer_name": reviewer.get("reviewer_name", ""),
+            "notion_page_id": state.get("notion_page_id"),
+            "repo_full_name": state.get("repo_full_name", ""),
             "status": "in_review",
         })
         return {**state, "error": None}
@@ -137,20 +164,41 @@ async def save_state_node(state: ReviewState) -> ReviewState:
 async def handle_approval_node(state: ReviewState) -> ReviewState:
     logger.info("REVIEW | Entering node: handle_approval | pr=#%d", state["pr_number"])
     try:
-        reviewer = state.get("reviewer", {})
+        reviewer = state.get("reviewer") or {}
         reviewer_name = reviewer.get("reviewer_name", "Reviewer")
 
         if state.get("jira_ticket_key"):
             await tools.update_jira_pr_status(state["jira_ticket_key"], "Approved", state["pr_url"], reviewer_name)
         await tools.update_notion_pr_status(state.get("notion_page_id"), "Approved", state["pr_url"])
 
-        # Publish deploy.triggered
-        with KaosProducer() as producer:
-            producer.publish("deploy.triggered", key=str(state["pr_number"]), value={
-                "pr_number": state["pr_number"],
-                "service_name": state["service_name"],
-                "jira_ticket_key": state.get("jira_ticket_key"),
-            })
+        # GitHub reports both the approval and the merge of one PR, and both
+        # arrive here as pr.approved. Deploy each head commit only once.
+        dynamo = DynamoClient()
+        deploy_key = (
+            f"deploy#{state['repo_full_name'] or state['service_name']}"
+            f"#{state['pr_number']}#{state['head_sha'] or state['commit_id']}"
+        )
+        if not dynamo.save_idempotency_key(deploy_key):
+            logger.info("REVIEW | Deploy already triggered | pr=#%d", state["pr_number"])
+            return {**state, "error": None}
+
+        try:
+            with KaosProducer() as producer:
+                producer.publish("deploy.triggered", key=str(state["pr_number"]), value={
+                    "pr_number": state["pr_number"],
+                    "service_name": state["service_name"],
+                    "application_name": state["service_name"],
+                    "deployment_group": f"{state['service_name']}-group",
+                    "github_repo": state["repo_full_name"],
+                    "commit_id": state["commit_id"],
+                    "jira_ticket_key": state.get("jira_ticket_key"),
+                    "notion_page_id": state.get("notion_page_id"),
+                })
+        except Exception:
+            dynamo.release_idempotency_key(deploy_key)  # let a retry deploy
+            raise
+
+        dynamo.update_pr_state(state["pr_number"], state["service_name"], {"status": "approved"})
 
         return {**state, "error": None}
     except Exception as exc:
@@ -160,7 +208,7 @@ async def handle_approval_node(state: ReviewState) -> ReviewState:
 async def handle_changes_node(state: ReviewState) -> ReviewState:
     logger.info("REVIEW | Entering node: handle_changes | pr=#%d", state["pr_number"])
     try:
-        reviewer = state.get("reviewer", {})
+        reviewer = state.get("reviewer") or {}
         await tools.notify_developer_changes_requested(
             author_slack_id=state.get("pr_author_slack_id", ""),
             reviewer_name=reviewer.get("reviewer_name", "Reviewer"),
@@ -235,6 +283,9 @@ async def run_review(event: dict[str, Any]) -> ReviewState:
         "pr_url": payload.get("pr_url", ""),
         "pr_author_login": pr_author.get("login", "") if isinstance(pr_author, dict) else str(pr_author),
         "pr_author_slack_id": "",
+        "repo_full_name": payload.get("repo_full_name", ""),
+        "commit_id": payload.get("commit_id", ""),
+        "head_sha": payload.get("head_sha", ""),
         "service_name": payload.get("service_name", ""),
         "jira_ticket_key": payload.get("jira_ticket_key"),
         "notion_page_id": None,
@@ -260,7 +311,10 @@ if __name__ == "__main__":
     REVIEW_TOPICS = ["pr.opened", "pr.reviewed", "pr.approved"]
 
     def handler(event: dict[str, Any]) -> None:
-        asyncio.run(run_review(event))
+        result = asyncio.run(run_review(event))
+        if result.get("error"):
+            # Raising hands the event to the consumer's retry and dead letter queue.
+            raise RuntimeError(result["error"])
 
     def run_consumer(topic: str) -> None:
         logger.info("Review Agent subscribing to %s", topic)
