@@ -274,6 +274,16 @@ def test_chatbot_answers_from_the_graph_and_the_session(visitor) -> None:
     assert len(visitor.http.get("/chat").json()["turns"]) == 12
 
 
+def test_chatbot_finds_a_failure_that_was_fixed_later(visitor) -> None:
+    ask = lambda q: visitor.post("/chat", query=q)["answer"]
+    assert "Nothing has failed" in ask("what went wrong")
+    last_diagnosis(visitor)
+    visitor.ship("healthy")
+    visitor.wait(lambda s: any(e["topic"] == "ticket.resolved" for e in s["events"]) and idle(s))
+    answer = ask("what went wrong")
+    assert "port" in answer.lower() and "PaymentService is live" in answer
+
+
 def last_diagnosis(visitor: Visitor) -> dict:
     """Break one more deploy and return its diagnosis."""
     number = visitor.ship("port_conflict")
