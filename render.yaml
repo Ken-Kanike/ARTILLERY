@@ -23,7 +23,5 @@ services:
         value: cf-connecting-ip
       - key: DATABASE_URL
         sync: false
-      - key: GEMINI_API_KEY
-        sync: false
       - key: ALLOWED_ORIGINS
         sync: false
