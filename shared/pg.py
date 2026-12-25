@@ -321,6 +321,19 @@ def recent_deployments(only_failures: bool, limit: int = 6) -> list[str]:
     return [row["detail"] for row in rows]
 
 
+def recent_problems(limit: int = 10) -> list[str]:
+    """Everything that failed in this session and how it ended, newest first. Empty if nothing failed."""
+    endings = ["resolve", "create_jira"]  # a deploy that went live, and a bug that got its ticket after all
+    rows = query(
+        "SELECT agent, name, detail, status FROM steps WHERE session_id = %s AND "
+        "(status = 'error' OR detail LIKE 'Gave up%%' OR name = ANY(%s)) ORDER BY id DESC LIMIT %s",
+        (context.session_id.get(), ["diagnose", "notify_failure", "escalate", *endings], limit),
+    )
+    if all(row["name"] in endings and row["status"] != "error" for row in rows):
+        return []
+    return [f"{row['agent'].capitalize()}: {row['detail']}" for row in rows]
+
+
 def search_activity(text: str, service: Optional[str] = None, limit: int = 6) -> list[str]:
     """Find what the agents did in this session, best word match first, then newest."""
     import re

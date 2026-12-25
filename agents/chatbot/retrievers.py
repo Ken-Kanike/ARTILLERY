@@ -104,6 +104,9 @@ async def retrieve_from_vector_store(question: str, entities: dict[str, Any]) ->
             if found:
                 return "\n".join(f"- {line}" for line in found)
             return "No failed deployments in this session." if wants_cause else "No deployments in this session yet."
+        if re.search(r"\b(wrong|fail\w*|broke\w*|errors?|problems?|crash\w*|cause\w*)\b", question, re.I):
+            found = pg.recent_problems()
+            return "\n".join(["Newest first:", *(f"- {line}" for line in found)]) if found else "Nothing has failed in this session."
         return "\n".join(f"- {line}" for line in pg.search_activity(question, entities.get("service_name")))
 
     from shared.vector_store import VectorStore
