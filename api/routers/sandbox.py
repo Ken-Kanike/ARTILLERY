@@ -125,7 +125,7 @@ def ai_status(session: str) -> dict[str, Any]:
         status |= {"provider": entry.connection.name, "model": entry.model, "problem": entry.problem}
     if entry and entry.model:
         return {"source": "visitor", **status}
-    if settings.GEMINI_API_KEY:
+    if settings.gemini_key:
         return {"source": "site", **status, "model": settings.GEMINI_MODEL}
     return {"source": "rules", **status}
 

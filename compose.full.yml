@@ -18,6 +18,7 @@ x-app: &app
     NEO4J_USERNAME: neo4j
     NEO4J_PASSWORD: ${NEO4J_PASSWORD:-artilery-local}
     GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    SHARE_GEMINI_KEY: "true"
     ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
     CLIENT_IP_HEADER: ${CLIENT_IP_HEADER:-}
   depends_on:

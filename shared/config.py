@@ -86,7 +86,11 @@ class ArtilerySettings(BaseSettings):
     ACTIONS_PER_HOUR: int = Field(default=60, description="Sandbox actions per visitor per hour")
     CHATS_PER_HOUR: int = Field(default=30, description="Sandbox questions per visitor per hour")
     ACTIONS_PER_DAY_TOTAL: int = Field(default=5000, description="Sandbox actions per day, all visitors")
-    LLM_CALLS_PER_DAY: int = Field(default=200, description="Calls per day with GEMINI_API_KEY, all visitors. Visitors' own keys do not count")
+    SHARE_GEMINI_KEY: bool = Field(
+        default=False,
+        description="Let visitors without their own key use GEMINI_API_KEY. Off, so that a key left here costs nothing",
+    )
+    LLM_CALLS_PER_DAY: int = Field(default=200, description="Calls per day with a shared GEMINI_API_KEY, all visitors. Visitors' own keys do not count")
 
     # ── Confluent Cloud (Kafka) — used in production mode ────────────────
     CONFLUENT_BOOTSTRAP_SERVERS: Optional[str] = Field(
@@ -247,6 +251,11 @@ class ArtilerySettings(BaseSettings):
         return self
 
     # ── Helpers ──────────────────────────────────────────────────────────
+
+    @property
+    def gemini_key(self) -> Optional[str]:
+        """The server's own Gemini key, if it may be used here."""
+        return self.GEMINI_API_KEY if self.SHARE_GEMINI_KEY or not self.SANDBOX else None
 
     @property
     def is_local(self) -> bool:
