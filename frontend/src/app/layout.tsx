@@ -17,6 +17,15 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <SessionProvider>
           <Header />
           <main>{children}</main>
+          <footer className="site-footer">
+            <div>
+              <p>© 2026 Junaid Shaikh</p>
+              <p>
+                <a href="https://github.com/Ken-Kanike">GitHub</a>
+                <a href="https://github.com/Ken-Kanike/ARTILLERY">Source code</a>
+              </p>
+            </div>
+          </footer>
         </SessionProvider>
       </body>
     </html>
