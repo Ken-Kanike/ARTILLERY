@@ -139,7 +139,8 @@ def base(request, tmp_path_factory):
     threading.Thread(target=providers.serve_forever, daemon=True).start()
     env = {
         **os.environ, "SANDBOX": "true", "RUN_WORKERS": "true", "ARTILERY_ENV": "production",
-        "DATABASE_URL": DATABASE, "EVENT_BUS": bus, "GRAPH_BACKEND": "memory", "GEMINI_API_KEY": "",
+        "DATABASE_URL": DATABASE, "EVENT_BUS": bus, "GRAPH_BACKEND": "memory",
+        "GEMINI_API_KEY": GOOD_KEY,  # not shared, so visitors must never get answers from it
         "KAFKA_BOOTSTRAP_SERVERS": KAFKA or "", "CLIENT_IP_HEADER": "x-test-ip",
         "AI_STAND_IN_URL": f"http://127.0.0.1:{providers.server_port}", "ACTIONS_PER_HOUR": "500", "SLACK_BOT_TOKEN": "must-not-be-used",
     }

@@ -160,9 +160,11 @@ async def _send(connection: Connection, method: str, path: str, body: Optional[d
         raise ProviderError(f"{connection.name} could not be reached.") from exc
 
 
-def _explain(connection: Connection, status: int, model: str = "") -> str:
+def _explain(connection: Connection, status: int, model: str = "", data: Any = None) -> str:
     name = connection.name
-    if status in (401, 403) or (status == 400 and not model):
+    # Gemini and Grok answer 400 for a bad key too, and only the message tells it apart.
+    bad_key = status == 400 and (not model or "api key" in str(data).lower())
+    if status in (401, 403) or bad_key:
         return f"{name} did not accept the key."
     if status == 402:
         return f"{name} says this account has no credit."
@@ -250,7 +252,7 @@ async def complete(
 
     status, data = await _send(connection, "POST", path, body)
     if status != 200:
-        raise ProviderError(_explain(connection, status, model))
+        raise ProviderError(_explain(connection, status, model, data))
     text = _read_text(style, data)
     if not text.strip():
         raise ProviderError(f"{connection.name} returned an empty answer.")

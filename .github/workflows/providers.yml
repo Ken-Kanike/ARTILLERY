@@ -1,0 +1,22 @@
+name: AI providers
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [shared/providers.py, tests/test_live_providers.py, .github/workflows/providers.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    name: Real providers refuse a made-up key
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip }
+      - run: pip install -r requirements-app.txt pytest==9.0.3
+      - run: python -m pytest tests/test_live_providers.py -v -rP
+        env: { LIVE_PROVIDERS: "1" }

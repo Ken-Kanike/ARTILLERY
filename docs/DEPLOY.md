@@ -16,14 +16,13 @@ Visitors connect their own key on the **Models** page, so the server needs none.
 failed deploys are diagnosed by built-in rules and questions are answered with the matching data.
 
 If you would rather pay for everyone, create a Gemini key at <https://aistudio.google.com/apikey> and
-set it as `GEMINI_API_KEY` in Render. `LLM_CALLS_PER_DAY` limits it to 200 calls a day.
+set it as `GEMINI_API_KEY` in Render, together with `SHARE_GEMINI_KEY=true`. `LLM_CALLS_PER_DAY` limits it to 200 calls a day.
 
 ## 3. API and agents: Render
 
 1. At <https://dashboard.render.com> choose **New > Blueprint** and select this repository.
 2. Fill in the values it asks for:
    - `DATABASE_URL`: the Neon connection string
-   - `GEMINI_API_KEY`: leave it empty, see step 2
    - `ALLOWED_ORIGINS`: `https://example.com` for now. Step 4 gives you the real value
 3. When it is live, open `https://<your-service>.onrender.com/health/database`. It should say `ok`.
 

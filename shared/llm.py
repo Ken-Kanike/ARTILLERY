@@ -79,7 +79,7 @@ async def invoke_llm(
                 raise LLMUnavailable(str(exc)) from exc
             visitor_keys.report(session, None)
             return answer
-        if not settings.GEMINI_API_KEY:
+        if not settings.gemini_key:
             raise LLMUnavailable("No AI model is connected")
         if not pg.allow("llm", settings.LLM_CALLS_PER_DAY, 86400):
             raise LLMUnavailable("The daily AI budget is used up")
