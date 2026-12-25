@@ -36,7 +36,7 @@ def test_a_made_up_key_is_refused(provider, model, address, monkeypatch) -> None
     connection = Connection(PROVIDERS[provider], "made-up-key-for-a-test", address)
     with pytest.raises(ProviderError, match="did not accept the key"):
         asyncio.run(list_models(connection))
-    with pytest.raises(ProviderError):
+    with pytest.raises(ProviderError, match="did not accept the key"):
         asyncio.run(complete(connection, model, "Hello"))
     for status, body in answers:
         print(provider, status, str(body)[:160])
